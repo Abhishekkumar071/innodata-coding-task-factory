@@ -273,6 +273,47 @@ def write_task_package(
 # --------------------------------------------------------------------------------------
 
 
+def _is_symlink(path: Path) -> bool:
+    return path.is_symlink()
+
+
+def _symlink_target(path: Path) -> Path | None:
+    """Fully resolved symlink target, or ``None`` if broken / looping / unresolvable."""
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _scan_package(task_dir: Path, scope: list[str], leaks: list[str]) -> set[str]:
+    """Return package-relative POSIX paths of regular files.
+
+    Symlinks (to files, to directories, or broken) are never followed or read: a link that
+    resolves outside ``task_dir`` or cannot be resolved is a leak; any other link is a scope
+    violation (packages must contain only regular files).
+    """
+    root = task_dir.resolve()
+    present: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(task_dir, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            path = base / name
+            if not _is_symlink(path):
+                continue
+            rel = path.relative_to(task_dir).as_posix()
+            target = _symlink_target(path)
+            if target is None or not target.is_relative_to(root):
+                leaks.append(f"symlink {rel!r} points outside the task package or is unresolvable")
+            else:
+                scope.append(f"symlink {rel!r} is not allowed (regular files only)")
+        dirnames[:] = sorted(d for d in dirnames if not _is_symlink(base / d))
+        for name in filenames:
+            path = base / name
+            if not _is_symlink(path) and path.is_file():
+                present.add(path.relative_to(task_dir).as_posix())
+    return present
+
+
 def _read_text_checked(path: Path, rel: str, scope: list[str]) -> str | None:
     data = path.read_bytes()
     if data.startswith(b"\xef\xbb\xbf"):
@@ -382,8 +423,9 @@ def validate_package(
     if not task_dir.is_dir():
         raise ScopeViolation(f"task package directory not found: {task_dir}")
 
-    # 1. Layout: required files, exactly one feature module, nothing else.
-    present = {p.relative_to(task_dir).as_posix() for p in task_dir.rglob("*") if p.is_file()}
+    # 1. Layout: required files, exactly one feature module, nothing else. Symlinks are
+    #    reported and never followed or read.
+    present = _scan_package(task_dir, scope, leaks)
     for rel in REQUIRED_FILES:
         if rel not in present:
             scope.append(f"missing required file: {rel}")
@@ -412,9 +454,15 @@ def validate_package(
     meta: dict = {}
     if "task.toml" in texts:
         try:
-            meta = tomllib.loads(texts["task.toml"]).get("metadata", {})
+            parsed = tomllib.loads(texts["task.toml"])
         except tomllib.TOMLDecodeError as exc:
             scope.append(f"task.toml: invalid TOML ({exc})")
+        else:
+            raw_meta = parsed.get("metadata")
+            if isinstance(raw_meta, dict) and raw_meta:
+                meta = raw_meta
+            else:
+                scope.append("task.toml: missing or invalid [metadata] table")
     task_id = str(meta.get("task_id", ""))
     meta_ok = False
     if meta:

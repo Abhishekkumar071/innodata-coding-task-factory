@@ -11,7 +11,7 @@ Defines the tech stack, repository layout and ownership, environment setup, **fr
 | Layer | Technology | Notes |
 | :--- | :--- | :--- |
 | Language & packaging | Python `3.11+`, single `pyproject.toml`, `pip install -e ".[dev]"` | `task_factory` + `backend` in one project |
-| Harbor evaluation | `harbor==0.25.*` installed as an **isolated tool** (`pipx install "harbor==0.25.*"` or `uv tool install`) + Docker Engine/Desktop | Invoked as a CLI subprocess (ADR-12); exact version recorded in `environment.json` |
+| Harbor evaluation | `harbor==0.25.*` installed as an **isolated tool** (`pipx`, `uv tool`, or a dedicated venv) + Docker Engine/Desktop. **Harbor 0.25.0 needs Python ≥ 3.12** in that tool env (the factory itself stays on 3.11+). | Invoked as a CLI subprocess via `HARBOR_BIN` (ADR-12); exact version recorded in `environment.json` |
 | Stage 1 sandbox | Docker (`docker run --network none`), image built from the Harbor Dockerfile template | ADR-01 |
 | LLM client | **One** provider SDK behind `task_factory/llm_client.py` | **Decision D1 (provisional, 28 Nov):** `google-genai` with default model `gemini-2.5-flash` (env-configurable; final model name confirmed by Alok). Implement that one + a `FakeLLM` for tests. Do not add multiple SDKs. |
 | Git & analysis | `GitPython` (or `git` subprocess), stdlib `ast`, `difflib` | Worktrees, diffs, AST symbol map |
@@ -95,15 +95,18 @@ pip install --upgrade pip
 pip install -e ".[dev]"
 cp .env.example .env                   # fill LLM key (Alok/Abhishek); others can use LLM_MODE=replay
 
-# 3. Harbor (isolated)
-pipx install "harbor==0.25.*"          # or: uv tool install "harbor==0.25.*"
-harbor --version
+# 3. Harbor (isolated tool env; harbor 0.25.0 requires Python >= 3.12)
+pipx install --python python3.12 "harbor==0.25.*"      # or: uv tool install --python 3.12 "harbor==0.25.*"
+# Windows alternative:  py -3.12 -m venv %USERPROFILE%\.harbor-venv
+#                       %USERPROFILE%\.harbor-venv\Scripts\pip install "harbor==0.25.*"
+#                       set HARBOR_BIN=%USERPROFILE%\.harbor-venv\Scripts\harbor.exe   (or put it in .env)
+harbor --version                       # must print 0.25.x
 
 # 4. Factory self-check (after Mrityunjay's doctor lands)
 python -m task_factory doctor
 ```
 
-**Windows notes:** Stage 2 evidence runs happen on **WSL2/Linux** (architecture §6). After `.gitattributes` lands, run `git add --renormalize .` once (Abhishek) and re-clone or `git checkout` on other machines.
+**Windows notes:** native Windows `harbor run` works with Docker Desktop (verified at Gate 1, 28 Nov); WSL2/Linux also work and are the fallback. Docker Desktop must be running. After `.gitattributes` lands, run `git add --renormalize .` once (Abhishek) and re-clone or `git checkout` on other machines.
 
 **Pinning the click commit (Abhishek, 27 Nov):**
 ```bash
@@ -397,7 +400,15 @@ def validate_package(task_dir: Path, *, base_commit: str | None = None,
 # harbor_runner.py (Abhishek)
 def validate_task(task_dir: Path, run_id: str,
                   modes: tuple[ValidationMode, ...] = ("harbor_nop", "harbor_oracle")) -> list[ValidationOutcome]
-def write_evidence_summary(result: RunResult) -> Path
+#   out: <artifacts>/harbor_runs/<run_id>/<task_id>/<mode>/   evidence: <artifacts>/validation_evidence/<task_id>/<mode>/
+#   raises ConfigError (bad task_id/run_id/mode) and HarborError (CLI missing / not 0.25.x);
+#   every other failure is returned as ValidationOutcome(reward=None|value, status="error", accepted=False)
+def write_evidence_summary(result: RunResult) -> Path                    # summary.json/.md + environment.json
+def check_harbor() -> str                                               # for `doctor`; cached per HARBOR_BIN
+def run_single_harbor(task_dir: Path, *, mode: ValidationMode, out_dir: Path, evidence_dir: Path,
+                      mutant_id: str | None = None, task_id: str | None = None) -> ValidationOutcome
+#   reused by mutation_tester (mode="mutant", agent=oracle); task_dir name must equal the task_id
+def is_accepted(mode: ValidationMode, summary: VerifierSummary | None, exception_free: bool) -> bool
 
 # mutation_tester.py (Abhishek, P1)
 def run_mutations(task_dir: Path, run_id: str, max_mutants: int = 3) -> list[ValidationOutcome]
