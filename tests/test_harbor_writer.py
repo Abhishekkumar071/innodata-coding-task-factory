@@ -687,3 +687,112 @@ THING_RETURNS = "def thing():\n    return '%s'\n"
 def test_plugin_partial(tmp_path):
     reward, s = _pytest_session(tmp_path, FEATURE_TESTS_LAZY, featmod=THING_RETURNS % "one")
     assert reward == "0.5\n" and s["f2p_passed"] == 1
+
+
+# --------------------------------------------------------------------------------------
+# PR #6 review fixes: malformed [metadata] and symlinks
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "toml_text",
+    [
+        "",
+        'version = "1.0"\n\n[verifier]\ntimeout_sec = 300.0\n',
+        'version = "1.0"\nmetadata = "oops"\n',
+        'version = "1.0"\nmetadata = ["a"]\n',
+        'version = "1.0"\n\n[metadata]\n',
+    ],
+    ids=["empty", "no-metadata", "metadata-string", "metadata-list", "metadata-empty"],
+)
+def test_missing_or_invalid_metadata_is_scope_violation(sample_task_dir, toml_text):
+    hw.write_text_lf(sample_task_dir / "task.toml", toml_text)
+    with pytest.raises(ScopeViolation) as info:
+        hw.validate_package(sample_task_dir)
+    assert "task.toml: missing or invalid [metadata] table" in _issues(info)
+
+
+def _symlink_or_skip(link: Path, target: Path, *, is_dir: bool = False) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=is_dir)
+    except (OSError, NotImplementedError) as exc:  # Windows without Developer Mode
+        pytest.skip(f"cannot create symlinks here: {exc}")
+
+
+def test_real_file_symlink_outside_package_is_a_leak(sample_task_dir, tmp_path):
+    outside = tmp_path / "secret.txt"
+    outside.write_bytes(b"solution\n")
+    _symlink_or_skip(sample_task_dir / "tests" / "evil.txt", outside)
+    with pytest.raises(LeakageDetected) as info:
+        hw.validate_package(sample_task_dir)
+    assert "symlink 'tests/evil.txt' points outside the task package" in _issues(info)
+
+
+def test_real_dir_symlink_outside_package_is_not_followed(sample_task_dir, tmp_path):
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "test_feature_x.py").write_bytes(b"\xff\xfe not utf-8")
+    _symlink_or_skip(sample_task_dir / "tests" / "linked", outside, is_dir=True)
+    with pytest.raises(LeakageDetected) as info:
+        hw.validate_package(sample_task_dir)
+    issues = _issues(info)
+    assert "symlink 'tests/linked' points outside" in issues
+    assert "linked/test_feature_x.py" not in issues  # never traversed or read
+
+
+def test_real_broken_symlink_is_a_leak(sample_task_dir, tmp_path):
+    _symlink_or_skip(sample_task_dir / "tests" / "dangling.txt", tmp_path / "does-not-exist")
+    with pytest.raises(LeakageDetected) as info:
+        hw.validate_package(sample_task_dir)
+    assert "symlink 'tests/dangling.txt' points outside" in _issues(info)
+
+
+def test_real_symlink_inside_package_is_scope_violation(sample_task_dir):
+    _symlink_or_skip(sample_task_dir / "tests" / "alias.sh", sample_task_dir / "tests" / "test.sh")
+    with pytest.raises(ScopeViolation) as info:
+        hw.validate_package(sample_task_dir)
+    assert "symlink 'tests/alias.sh' is not allowed" in _issues(info)
+
+
+def _fake_symlinks(monkeypatch, links: dict[str, Path | None]) -> None:
+    """Make regular files named in ``links`` look like symlinks resolving to the given target."""
+    monkeypatch.setattr(hw, "_is_symlink", lambda p: p.name in links)
+    monkeypatch.setattr(hw, "_symlink_target", lambda p: links[p.name])
+
+
+def test_symlink_outside_package_is_a_leak_monkeypatched(sample_task_dir, tmp_path, monkeypatch):
+    hw.write_text_lf(sample_task_dir / "tests" / "evil.txt", "placeholder")
+    _fake_symlinks(monkeypatch, {"evil.txt": tmp_path / "secret.txt"})
+    with pytest.raises(LeakageDetected) as info:
+        hw.validate_package(sample_task_dir)
+    issues = _issues(info)
+    assert "symlink 'tests/evil.txt' points outside the task package" in issues
+    assert "unexpected file in package: tests/evil.txt" not in issues  # excluded, not read
+
+
+def test_unresolvable_symlink_is_a_leak_monkeypatched(sample_task_dir, monkeypatch):
+    hw.write_text_lf(sample_task_dir / "tests" / "dangling.txt", "placeholder")
+    _fake_symlinks(monkeypatch, {"dangling.txt": None})
+    with pytest.raises(LeakageDetected) as info:
+        hw.validate_package(sample_task_dir)
+    assert "symlink 'tests/dangling.txt' points outside" in _issues(info)
+
+
+def test_symlinked_required_file_inside_package_monkeypatched(sample_task_dir, monkeypatch):
+    target = (sample_task_dir / "tests" / "test.sh").resolve()
+    _fake_symlinks(monkeypatch, {"test.sh": target})
+    with pytest.raises(ScopeViolation) as info:
+        hw.validate_package(sample_task_dir)
+    issues = _issues(info)
+    assert "symlink 'tests/test.sh' is not allowed" in issues
+    assert "missing required file: tests/test.sh" in issues
+
+
+def test_symlinked_directory_is_not_traversed_monkeypatched(sample_task_dir, monkeypatch):
+    target = (sample_task_dir / "tests" / "verifier").resolve()
+    _fake_symlinks(monkeypatch, {"verifier": target})
+    with pytest.raises(ScopeViolation) as info:
+        hw.validate_package(sample_task_dir)
+    issues = _issues(info)
+    assert "symlink 'tests/verifier' is not allowed" in issues
+    assert "missing required file: tests/verifier/reward_plugin.py" in issues
