@@ -1,0 +1,212 @@
+
+import type {
+  RunSummary,
+  TaskSummary,
+  TaskInspector,
+  ValidationOutcome,
+} from '../types/api'
+
+export const mockRuns: RunSummary[] = [
+  {
+    run_id: 'run_mock_001',
+    repo: 'pallets/click',
+    base_commit: '0123456789abcdef0123456789abcdef01234567',
+    status: 'completed',
+    tasks_generated: 5,
+    tasks_accepted: 5,
+    tasks_rejected: 0,
+    error: null,
+    created_at: '2026-11-30T09:00:00Z',
+    completed_at: '2026-11-30T09:12:00Z',
+  },
+]
+
+export const mockTasks: TaskSummary[] = [
+  {
+    task_id: 'task-mock-001',
+    run_id: 'run_mock_001',
+    axis: 'parameter-validation',
+    title: 'Add configurable validation for command parameters',
+    difficulty: 'easy',
+    target_files: ['src/click/core.py'],
+    status: 'packaged',
+    repair_attempts: 1,
+    nop_reward: 0,
+    oracle_reward: 1,
+    mutation_killed: 0,
+    mutation_total: 0,
+  },
+  {
+    task_id: 'task-mock-002',
+    run_id: 'run_mock_001',
+    axis: 'command-routing',
+    title: 'Support configurable command routing',
+    difficulty: 'medium',
+    target_files: ['src/click/core.py', 'src/click/decorators.py'],
+    status: 'harbor_passed',
+    repair_attempts: 2,
+    nop_reward: 0,
+    oracle_reward: 1,
+    mutation_killed: 0,
+    mutation_total: 0,
+  },
+  {
+    task_id: 'task-mock-003',
+    run_id: 'run_mock_001',
+    axis: 'formatting-termui',
+    title: 'Add configurable terminal formatting behavior',
+    difficulty: 'medium',
+    target_files: ['src/click/termui.py'],
+    status: 'precheck_passed',
+    repair_attempts: 1,
+    nop_reward: null,
+    oracle_reward: null,
+    mutation_killed: 0,
+    mutation_total: 0,
+  },
+  {
+    task_id: 'task-mock-004',
+    run_id: 'run_mock_001',
+    axis: 'context-envvar',
+    title: 'Add context-aware environment variable handling',
+    difficulty: 'hard',
+    target_files: ['src/click/core.py'],
+    status: 'synthesized',
+    repair_attempts: 0,
+    nop_reward: null,
+    oracle_reward: null,
+    mutation_killed: 0,
+    mutation_total: 0,
+  },
+  {
+    task_id: 'task-mock-005',
+    run_id: 'run_mock_001',
+    axis: 'testing-completion',
+    title: 'Extend command completion test coverage',
+    difficulty: 'easy',
+    target_files: ['tests/test_shell_completion.py'],
+    status: 'proposed',
+    repair_attempts: 0,
+    nop_reward: null,
+    oracle_reward: null,
+    mutation_killed: 0,
+    mutation_total: 0,
+  },
+]
+
+const mockValidations: ValidationOutcome[] = [
+  {
+    task_id: 'task-mock-001',
+    mode: 'stage1_base',
+    reward: null,
+    passed_feature: 3,
+    total_feature: 3,
+    passed_regression: 120,
+    total_regression: 120,
+    duration_sec: 12.4,
+    log_path: 'mock/stage1_attempt_1',
+    accepted: true,
+    status: 'ok',
+    mutant_id: null,
+  },
+  {
+    task_id: 'task-mock-001',
+    mode: 'harbor_nop',
+    reward: 0,
+    passed_feature: 0,
+    total_feature: 3,
+    passed_regression: 120,
+    total_regression: 120,
+    duration_sec: 18.2,
+    log_path: 'mock/harbor_nop',
+    accepted: true,
+    status: 'ok',
+    mutant_id: null,
+  },
+  {
+    task_id: 'task-mock-001',
+    mode: 'harbor_oracle',
+    reward: 1,
+    passed_feature: 3,
+    total_feature: 3,
+    passed_regression: 120,
+    total_regression: 120,
+    duration_sec: 20.1,
+    log_path: 'mock/harbor_oracle',
+    accepted: true,
+    status: 'ok',
+    mutant_id: null,
+  },
+]
+
+export const mockTaskInspector: TaskInspector = {
+  task_toml: `[task]
+id = "task-mock-001"
+title = "Add configurable validation for command parameters"
+difficulty = "easy"
+`,
+  instruction_md: `# Task: Configurable Parameter Validation
+
+Add configurable validation behavior for command parameters.
+
+## Requirements
+
+- Preserve existing default behavior.
+- Validate supported parameter values.
+- Add focused feature tests.
+`,
+  solution_patch: `diff --git a/src/click/core.py b/src/click/core.py
+index 0000000..1111111 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1,3 +1,5 @@
++# Mock example patch for frontend preview only.
++# This is not a real upstream patch.
+`,
+  feature_test_code: `def test_parameter_validation():
+    # Mock feature test preview.
+    assert True
+`,
+  fail_to_pass: [
+    'tests/test_core.py::test_parameter_validation',
+  ],
+  pass_to_pass: [
+    'tests/test_core.py::test_existing_parameter_behavior',
+  ],
+  validations: mockValidations,
+  package_path: 'mock/artifacts/tasks/task-mock-001',
+}
+
+export const mockLogs: Record<string, string> = {
+  stage1_attempt_1: `===== collect: collect.log =====
+Mock collection completed.
+
+===== oracle: oracle/pytest.log =====
+3 passed
+
+===== base: base/pytest.log =====
+120 passed
+`,
+  harbor_nop: `Mock Harbor NOP validation log
+Expected reward: 0.0
+Feature tests: 0 passed
+Regression tests: 120 passed
+`,
+  harbor_oracle: `Mock Harbor ORACLE validation log
+Expected reward: 1.0
+Feature tests: 3 passed
+Regression tests: 120 passed
+`,
+}
+
+export function getMockTask(taskId: string): TaskInspector {
+  if (taskId === 'task-mock-001') {
+    return mockTaskInspector
+  }
+
+  return {
+    ...mockTaskInspector,
+    validations: [],
+    package_path: null,
+  }
+}

@@ -26,13 +26,33 @@ function getDifficultyStyle(difficulty: TaskSummary['difficulty']) {
   }
 }
 
+function getStatusStyle(status: TaskSummary['status']) {
+  switch (status) {
+    case 'proposed':
+    case 'synthesized':
+      return 'border-blue-400/20 bg-blue-400/[0.08] text-blue-300'
+    case 'precheck_passed':
+    case 'packaged':
+    case 'harbor_passed':
+      return 'border-emerald-400/20 bg-emerald-400/[0.08] text-emerald-300'
+    case 'precheck_failed':
+    case 'harbor_failed':
+    case 'rejected':
+      return 'border-red-400/20 bg-red-400/[0.08] text-red-300'
+  }
+}
+
+function formatStatus(status: TaskSummary['status']) {
+  return status.replaceAll('_', ' ')
+}
+
 function formatReward(reward: number | null) {
   return reward === null ? 'Pending' : `${(reward * 100).toFixed(0)}%`
 }
 
 function RewardBadge({ reward }: { reward: number | null }) {
   return (
-    <span className="inline-flex rounded-full border border-blue-400/20 bg-blue-400/[0.08] px-2.5 py-1 text-xs font-semibold text-blue-300">
+    <span className="inline-flex whitespace-nowrap rounded-full border border-blue-400/20 bg-blue-400/[0.08] px-2.5 py-1 text-xs font-semibold text-blue-300">
       {formatReward(reward)}
     </span>
   )
@@ -56,7 +76,7 @@ export default function VariationsTable({
       setError(
         err instanceof Error
           ? err.message
-          : 'Unable to load task data from the backend.'
+          : 'Unable to load task data from the backend.',
       )
     } finally {
       setIsLoading(false)
@@ -77,7 +97,7 @@ export default function VariationsTable({
           setError(
             err instanceof Error
               ? err.message
-              : 'Unable to load task data from the backend.'
+              : 'Unable to load task data from the backend.',
           )
         }
       })
@@ -96,7 +116,7 @@ export default function VariationsTable({
 
   const totalRepairs = tasks.reduce(
     (total, task) => total + task.repair_attempts,
-    0
+    0,
   )
 
   const summaryCards = [
@@ -132,10 +152,7 @@ export default function VariationsTable({
         </div>
 
         <div>
-          <p className="text-sm font-semibold text-blue-300">
-            Live Backend Data
-          </p>
-
+          <p className="text-sm font-semibold text-blue-300">Backend Data</p>
           <p className="mt-1 text-xs leading-5 text-blue-200/70 sm:text-sm">
             Task variations are loaded from the backend API. Only tasks
             returned by the API are displayed.
@@ -155,7 +172,6 @@ export default function VariationsTable({
                 <p className="text-sm font-medium text-slate-400">
                   {card.label}
                 </p>
-
                 <p className="mt-3 font-mono text-3xl font-bold tracking-tight text-white">
                   {card.value}
                 </p>
@@ -182,9 +198,8 @@ export default function VariationsTable({
             <h2 className="text-base font-semibold text-white">
               Generated Task Variations
             </h2>
-
             <p className="mt-1 text-xs text-slate-500">
-              Task details and validation rewards
+              Task details, status and validation results
             </p>
           </div>
 
@@ -209,7 +224,6 @@ export default function VariationsTable({
             <p className="text-sm font-medium text-slate-300">
               Loading task variations...
             </p>
-
             <p className="mt-2 text-xs text-slate-500">
               Fetching task data from the backend.
             </p>
@@ -219,11 +233,9 @@ export default function VariationsTable({
             <p className="text-sm font-semibold text-red-300">
               Unable to load task variations
             </p>
-
             <p className="mt-2 break-words text-xs text-slate-400">
               {error}
             </p>
-
             <button
               type="button"
               onClick={() => void loadTasks()}
@@ -237,25 +249,42 @@ export default function VariationsTable({
             <p className="text-sm font-semibold text-slate-300">
               No tasks available yet
             </p>
-
             <p className="mt-2 text-xs text-slate-500">
               Generated tasks will appear here after a pipeline run.
             </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1250px] text-left text-sm">
+            <table className="w-full min-w-[1650px] table-fixed text-left text-sm">
+              <colgroup>
+                <col className="w-[145px]" />
+                <col className="w-[130px]" />
+                <col className="w-[230px]" />
+                <col className="w-[150px]" />
+                <col className="w-[220px]" />
+                <col className="w-[95px]" />
+                <col className="w-[130px]" />
+                <col className="w-[110px]" />
+                <col className="w-[105px]" />
+                <col className="w-[110px]" />
+                <col className="w-[115px]" />
+                <col className="w-[95px]" />
+              </colgroup>
+
               <thead className="bg-[#080f1d]">
                 <tr className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                  <th className="px-5 py-4">Task ID</th>
-                  <th className="px-5 py-4">Title</th>
-                  <th className="px-5 py-4">Axis</th>
-                  <th className="px-5 py-4">Target Module(s)</th>
-                  <th className="px-5 py-4">Difficulty</th>
-                  <th className="px-5 py-4">Repair Attempts</th>
-                  <th className="px-5 py-4">NOP Reward</th>
-                  <th className="px-5 py-4">Oracle Reward</th>
-                  <th className="px-5 py-4">Action</th>
+                  <th className="whitespace-nowrap px-4 py-4">Task ID</th>
+                  <th className="whitespace-nowrap px-4 py-4">Run ID</th>
+                  <th className="px-4 py-4">Title</th>
+                  <th className="px-4 py-4">Axis</th>
+                  <th className="px-4 py-4">Target Files</th>
+                  <th className="px-4 py-4">Difficulty</th>
+                  <th className="px-4 py-4">Status</th>
+                  <th className="px-4 py-4">Repair Attempts</th>
+                  <th className="px-4 py-4">NOP Reward</th>
+                  <th className="px-4 py-4">Oracle Reward</th>
+                  <th className="px-4 py-4">Mutations Killed</th>
+                  <th className="px-4 py-4">Action</th>
                 </tr>
               </thead>
 
@@ -263,49 +292,83 @@ export default function VariationsTable({
                 {tasks.map((task) => (
                   <tr
                     key={task.task_id}
-                    className="transition-colors duration-150 hover:bg-white/[0.035]"
+                    className="align-top transition-colors duration-150 hover:bg-white/[0.035]"
                   >
-                    <td className="whitespace-nowrap px-5 py-5">
-                      <span className="rounded-md border border-blue-400/15 bg-blue-400/[0.07] px-2.5 py-1.5 font-mono text-xs font-semibold text-blue-300">
+                    <td className="break-all px-4 py-5">
+                      <span className="inline-block rounded-md border border-blue-400/15 bg-blue-400/[0.07] px-2 py-1.5 font-mono text-xs font-semibold text-blue-300">
                         {task.task_id}
                       </span>
                     </td>
 
-                    <td className="px-5 py-5">
+                    <td className="break-all px-4 py-5">
+                      <span
+                        className="font-mono text-xs text-slate-400"
+                        title={task.run_id}
+                      >
+                        {task.run_id}
+                      </span>
+                    </td>
+
+                    <td className="break-words px-4 py-5">
                       <span className="font-medium text-slate-200">
                         {task.title}
                       </span>
                     </td>
 
-                    <td className="px-5 py-5 text-xs text-slate-400">
+                    <td className="break-words px-4 py-5 text-xs text-slate-400">
                       {axisLabels[task.axis]}
                     </td>
 
-                    <td className="px-5 py-5 text-xs text-slate-500">
-                      Not provided by API
+                    <td className="px-4 py-5 text-xs text-slate-400">
+                      {task.target_files.length > 0 ? (
+                        <ul className="space-y-2">
+                          {task.target_files.map((file) => (
+                            <li
+                              key={file}
+                              className="break-all leading-5"
+                            >
+                              {file}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="text-slate-600">—</span>
+                      )}
                     </td>
 
-                    <td className="px-5 py-5">
+                    <td className="px-4 py-5">
                       <span
-                        className={`inline-flex rounded-full border px-2.5 py-1 text-[11px] font-semibold capitalize ${getDifficultyStyle(task.difficulty)}`}
+                        className={`inline-flex rounded-full border px-2 py-1 text-[11px] font-semibold capitalize ${getDifficultyStyle(task.difficulty)}`}
                       >
                         {task.difficulty}
                       </span>
                     </td>
 
-                    <td className="px-5 py-5 font-mono text-slate-300">
+                    <td className="px-4 py-5">
+                      <span
+                        className={`inline-flex rounded-full border px-2 py-1 text-[11px] font-semibold capitalize ${getStatusStyle(task.status)}`}
+                      >
+                        {formatStatus(task.status)}
+                      </span>
+                    </td>
+
+                    <td className="px-4 py-5 font-mono text-slate-300">
                       {task.repair_attempts}
                     </td>
 
-                    <td className="px-5 py-5">
+                    <td className="px-4 py-5">
                       <RewardBadge reward={task.nop_reward} />
                     </td>
 
-                    <td className="px-5 py-5">
+                    <td className="px-4 py-5">
                       <RewardBadge reward={task.oracle_reward} />
                     </td>
 
-                    <td className="px-5 py-5">
+                    <td className="px-4 py-5 font-mono text-slate-300">
+                      {task.mutation_killed}/{task.mutation_total}
+                    </td>
+
+                    <td className="px-4 py-5">
                       <button
                         type="button"
                         onClick={() => onSelectTask(task)}
@@ -325,10 +388,7 @@ export default function VariationsTable({
           <p className="text-xs text-slate-500">
             Showing {tasks.length} backend task(s)
           </p>
-
-          <p className="text-xs text-slate-600">
-            Coding Task Factory
-          </p>
+          <p className="text-xs text-slate-600">Coding Task Factory</p>
         </div>
       </div>
     </section>

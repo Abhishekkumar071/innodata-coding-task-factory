@@ -12,6 +12,8 @@ import type {
   TaskAxis,
 } from '../../types/api'
 
+const REPOSITORY = 'pallets/click'
+
 const taskAxes: { value: TaskAxis; label: string }[] = [
   { value: 'parameter-validation', label: 'Parameter Validation' },
   { value: 'command-routing', label: 'Command Routing' },
@@ -22,20 +24,26 @@ const taskAxes: { value: TaskAxis; label: string }[] = [
 
 type DisplayStage =
   | 'analyze'
+  | 'baseline'
   | 'ideate'
   | 'synthesize'
   | 'precheck'
-  | 'harbor_validate'
+  | 'package'
+  | 'harbor_nop'
+  | 'harbor_oracle'
 
 const pipelineStages: {
   value: DisplayStage
   label: string
 }[] = [
   { value: 'analyze', label: 'Analyze' },
+  { value: 'baseline', label: 'Baseline' },
   { value: 'ideate', label: 'Ideate' },
   { value: 'synthesize', label: 'Synthesize' },
   { value: 'precheck', label: 'Fast Check' },
-  { value: 'harbor_validate', label: 'Harbor Validate' },
+  { value: 'package', label: 'Package' },
+  { value: 'harbor_nop', label: 'Harbor NOP' },
+  { value: 'harbor_oracle', label: 'Harbor Oracle' },
 ]
 
 const cardClass =
@@ -47,26 +55,25 @@ const inputClass =
 const labelClass =
   'mb-2 block text-sm font-medium text-slate-300'
 
-function mapPipelineEvent(stage: PipelineStage): DisplayStage | null {
+function mapPipelineEvent(
+  stage: PipelineStage
+): DisplayStage | null {
   switch (stage) {
     case 'analyze':
-      return 'analyze'
+    case 'baseline':
     case 'ideate':
-      return 'ideate'
     case 'synthesize':
-      return 'synthesize'
     case 'precheck':
-      return 'precheck'
+    case 'package':
     case 'harbor_nop':
     case 'harbor_oracle':
-      return 'harbor_validate'
+      return stage
     default:
       return null
   }
 }
 
 export default function PipelineRunner() {
-  const [repo, setRepo] = useState('pallets/click')
   const [baseCommit, setBaseCommit] = useState('')
   const [count, setCount] = useState(5)
   const [axes, setAxes] = useState<TaskAxis[]>(
@@ -76,7 +83,9 @@ export default function PipelineRunner() {
 
   const [isRunning, setIsRunning] = useState(false)
   const [activeStage, setActiveStage] = useState(-1)
-  const [completedStages, setCompletedStages] = useState<DisplayStage[]>([])
+  const [completedStages, setCompletedStages] = useState<
+    DisplayStage[]
+  >([])
 
   const [error, setError] = useState('')
   const [connectionWarning, setConnectionWarning] = useState('')
@@ -85,7 +94,14 @@ export default function PipelineRunner() {
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [latestMessage, setLatestMessage] = useState('')
 
-  const totalStages = runHarbor ? 5 : 4
+  const visibleStages = pipelineStages.filter(
+    (stage) =>
+      runHarbor ||
+      (stage.value !== 'harbor_nop' &&
+        stage.value !== 'harbor_oracle')
+  )
+
+  const totalStages = visibleStages.length
 
   const toggleAxis = (axis: TaskAxis) => {
     setAxes((current) =>
@@ -105,37 +121,66 @@ export default function PipelineRunner() {
     setLatestMessage('')
   }
 
-  // Handle live backend pipeline events.
-  const handlePipelineEvent = useCallback((event: PipelineEvent) => {
-    setLatestMessage(event.message)
-    setConnectionWarning('')
+  // Handle V2 pipeline events, including the final run event.
+  const handlePipelineEvent = useCallback(
+    (event: PipelineEvent) => {
+      setLatestMessage(event.message)
+      setConnectionWarning('')
 
-    if (
-        event.stage === 'harbor_nop' ||
-        event.stage === 'harbor_oracle'
-    ) {
-        setActiveStage(4)
+      if (event.stage === 'run') {
+        const finalMessage = event.message.toLowerCase()
+
+        if (finalMessage === 'completed') {
+          setCompletedStages(
+            pipelineStages
+              .filter(
+                (stage) =>
+                  runHarbor ||
+                  (stage.value !== 'harbor_nop' &&
+                    stage.value !== 'harbor_oracle')
+              )
+              .map((stage) => stage.value)
+          )
+
+          setActiveStage(-1)
+          setIsRunning(false)
+          setIsCompleted(true)
+          setError('')
+          setLatestMessage('Pipeline completed.')
+          setActiveRunId(null)
+        } else if (finalMessage === 'failed') {
+          setError(
+            'The backend reported that this pipeline run failed.'
+          )
+          setIsRunning(false)
+          setIsCompleted(false)
+          setActiveStage(-1)
+          setActiveRunId(null)
+        }
+
         return
-    }
+      }
 
-    const displayStage = mapPipelineEvent(event.stage)
+      const displayStage = mapPipelineEvent(event.stage)
 
-    if (!displayStage) {
-      return
-    }
+      if (!displayStage) {
+        return
+      }
 
-    const stageIndex = pipelineStages.findIndex(
-      (stage) => stage.value === displayStage
-    )
+      const stageIndex = pipelineStages.findIndex(
+        (stage) => stage.value === displayStage
+      )
 
-    setActiveStage(stageIndex)
+      setActiveStage(stageIndex)
 
-    setCompletedStages((current) =>
-      current.includes(displayStage)
-        ? current
-        : [...current, displayStage]
-    )
-  }, [])
+      setCompletedStages((current) =>
+        current.includes(displayStage)
+          ? current
+          : [...current, displayStage]
+      )
+    },
+    [runHarbor]
+  )
 
   // Subscribe to live Server-Sent Events.
   useEffect(() => {
@@ -150,13 +195,14 @@ export default function PipelineRunner() {
         setConnectionWarning(
           'Live connection interrupted. Waiting for reconnection...'
         )
-      }
+      },
+      runHarbor
     )
 
     return () => {
       eventSource.close()
     }
-  }, [activeRunId, handlePipelineEvent])
+  }, [activeRunId, handlePipelineEvent, runHarbor])
 
   // Poll backend for the actual run status.
   useEffect(() => {
@@ -185,7 +231,9 @@ export default function PipelineRunner() {
           const finishedStages = pipelineStages
             .filter(
               (stage) =>
-                runHarbor || stage.value !== 'harbor_validate'
+                runHarbor ||
+                (stage.value !== 'harbor_nop' &&
+                  stage.value !== 'harbor_oracle')
             )
             .map((stage) => stage.value)
 
@@ -193,12 +241,18 @@ export default function PipelineRunner() {
           setActiveStage(-1)
           setIsRunning(false)
           setIsCompleted(true)
+          setError('')
           setConnectionWarning('')
           setLatestMessage('Pipeline completed.')
           setActiveRunId(null)
         } else if (run.status === 'failed') {
-          setError('The backend reported that this pipeline run failed.')
+          setError(
+            run.error ||
+              'The backend reported that this pipeline run failed.'
+          )
           setIsRunning(false)
+          setIsCompleted(false)
+          setActiveStage(-1)
           setActiveRunId(null)
         } else {
           setConnectionWarning('')
@@ -226,7 +280,7 @@ export default function PipelineRunner() {
     }
   }, [activeRunId, runHarbor])
 
-  // Start a real pipeline run through the backend API.
+  // Start a pipeline run through the V2 backend API.
   const startPipeline = async (
     event: FormEvent<HTMLFormElement>
   ) => {
@@ -236,18 +290,17 @@ export default function PipelineRunner() {
     setConnectionWarning('')
     setLatestMessage('')
 
-    if (!repo.trim()) {
-      setError('Please enter a repository name.')
-      return
-    }
-
     if (!/^[a-fA-F0-9]{40}$/.test(baseCommit.trim())) {
       setError('Please enter a valid 40-character Git commit SHA.')
       return
     }
 
-    if (count < 1 || count > 5) {
-      setError('Task count must be between 1 and 5.')
+    if (
+      !Number.isInteger(count) ||
+      count < 1 ||
+      count > 15
+    ) {
+      setError('Task count must be between 1 and 15.')
       return
     }
 
@@ -265,7 +318,7 @@ export default function PipelineRunner() {
 
     try {
       const response = await createRun({
-        repo: repo.trim(),
+        repo: REPOSITORY,
         base_commit: baseCommit.trim(),
         count,
         axes,
@@ -348,9 +401,8 @@ export default function PipelineRunner() {
                 GitHub Repository
               </label>
               <input
-                value={repo}
-                onChange={(event) => setRepo(event.target.value)}
-                placeholder="pallets/click"
+                value={REPOSITORY}
+                readOnly
                 disabled={isRunning}
                 className={inputClass}
               />
@@ -384,15 +436,17 @@ export default function PipelineRunner() {
                 disabled={isRunning}
                 className={inputClass}
               >
-                {[1, 2, 3, 4, 5].map((number) => (
-                  <option
-                    key={number}
-                    value={number}
-                    className="bg-[#0e1728]"
-                  >
-                    {number} {number === 1 ? 'Task' : 'Tasks'}
-                  </option>
-                ))}
+                {Array.from({ length: 15 }, (_, index) => index + 1).map(
+                  (number) => (
+                    <option
+                      key={number}
+                      value={number}
+                      className="bg-[#0e1728]"
+                    >
+                      {number} {number === 1 ? 'Task' : 'Tasks'}
+                    </option>
+                  )
+                )}
               </select>
             </div>
 
@@ -627,79 +681,71 @@ export default function PipelineRunner() {
             </h3>
 
             <div className="space-y-0">
-              {pipelineStages
-                .filter(
-                  (stage) =>
-                    runHarbor || stage.value !== 'harbor_validate'
+              {visibleStages.map((stage, index) => {
+                const isDone = completedStages.includes(stage.value)
+                const stageIndex = pipelineStages.findIndex(
+                  (item) => item.value === stage.value
                 )
-                .map((stage, index, visibleStages) => {
-                  const isDone = completedStages.includes(stage.value)
+                const isActive =
+                  isRunning && activeStage === stageIndex
+                const isLast = index === visibleStages.length - 1
 
-                  const stageIndex = pipelineStages.findIndex(
-                    (item) => item.value === stage.value
-                  )
-
-                  const isActive =
-                    isRunning && activeStage === stageIndex
-
-                  const isLast = index === visibleStages.length - 1
-
-                  return (
-                    <div key={stage.value} className="flex gap-4">
-                      <div className="flex flex-col items-center">
-                        <div
-                          className={`z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-xs font-bold transition ${
-                            isDone
-                              ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
-                              : isActive
-                                ? 'border-blue-400/40 bg-blue-500/15 text-blue-300'
-                                : 'border-white/[0.08] bg-[#080f1d] text-slate-600'
-                          }`}
-                        >
-                          {isDone ? (
-                            '✓'
-                          ) : isActive ? (
-                            <span className="h-3 w-3 animate-spin rounded-full border-2 border-blue-300/30 border-t-blue-300" />
-                          ) : (
-                            String(index + 1).padStart(2, '0')
-                          )}
-                        </div>
-
-                        {!isLast && (
-                          <div
-                            className={`min-h-8 w-px ${
-                              isDone
-                                ? 'bg-emerald-400/30'
-                                : 'bg-white/[0.08]'
-                            }`}
-                          />
+                return (
+                  <div key={stage.value} className="flex gap-4">
+                    <div className="flex flex-col items-center">
+                      <div
+                        className={`z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-xs font-bold transition ${
+                          isDone
+                            ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                            : isActive
+                              ? 'border-blue-400/40 bg-blue-500/15 text-blue-300'
+                              : 'border-white/[0.08] bg-[#080f1d] text-slate-600'
+                        }`}
+                      >
+                        {isDone ? (
+                          '✓'
+                        ) : isActive ? (
+                          <span className="h-3 w-3 animate-spin rounded-full border-2 border-blue-300/30 border-t-blue-300" />
+                        ) : (
+                          String(index + 1).padStart(2, '0')
                         )}
                       </div>
 
-                      <div className="min-w-0 flex-1 pb-7">
-                        <p
-                          className={`text-sm font-semibold ${
+                      {!isLast && (
+                        <div
+                          className={`min-h-8 w-px ${
                             isDone
-                              ? 'text-emerald-300'
-                              : isActive
-                                ? 'text-blue-300'
-                                : 'text-slate-400'
+                              ? 'bg-emerald-400/30'
+                              : 'bg-white/[0.08]'
                           }`}
-                        >
-                          {stage.label}
-                        </p>
-
-                        <p className="mt-1 text-xs text-slate-600">
-                          {isDone
-                            ? 'Completed'
-                            : isActive
-                              ? 'Processing stage...'
-                              : 'Waiting'}
-                        </p>
-                      </div>
+                        />
+                      )}
                     </div>
-                  )
-                })}
+
+                    <div className="min-w-0 flex-1 pb-7">
+                      <p
+                        className={`text-sm font-semibold ${
+                          isDone
+                            ? 'text-emerald-300'
+                            : isActive
+                              ? 'text-blue-300'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {stage.label}
+                      </p>
+
+                      <p className="mt-1 text-xs text-slate-600">
+                        {isDone
+                          ? 'Completed'
+                          : isActive
+                            ? 'Processing stage...'
+                            : 'Waiting'}
+                      </p>
+                    </div>
+                  </div>
+                )
+              })}
             </div>
           </div>
 
