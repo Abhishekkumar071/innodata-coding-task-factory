@@ -48,7 +48,7 @@ AI coding agents and contributors: read [`AGENTS.md`](./AGENTS.md) first (rules,
 ## Quickstart
 
 ### Prerequisites
-Docker (daemon running), Git, Python 3.11+, Harbor `0.25.x` (`pipx install "harbor==0.25.*"`). Windows users run Harbor evidence on **WSL2**.
+Docker (daemon running), Git, Python 3.11+, and Harbor `0.25.x` in its own tool environment — **Harbor 0.25.0 needs Python ≥ 3.12** (`pipx install --python python3.12 "harbor==0.25.*"`; set `HARBOR_BIN` if it is not on `PATH`). Native Windows + Docker Desktop, WSL2 and Linux are all supported.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\Activate.ps1

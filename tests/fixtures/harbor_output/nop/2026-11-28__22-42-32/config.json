@@ -1,0 +1,18 @@
+{
+    "job_name": "2026-11-28__22-42-32",
+    "jobs_dir": "artifacts\\harbor_runs\\gate1\\nop",
+    "environment": {
+        "type": "docker",
+        "delete": false
+    },
+    "agents": [
+        {
+            "name": "nop"
+        }
+    ],
+    "tasks": [
+        {
+            "path": "tests\\fixtures\\sample_task\\click-00-manual-sample"
+        }
+    ]
+}

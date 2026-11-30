@@ -2,7 +2,7 @@
 
 This document is the **single source of truth** for the task package format produced by `task_factory/harbor_writer.py`, consumed by Harbor (`harbor==0.25.*`), executed by the Stage 1 sandbox (`sandbox_precheck.py`), and displayed in the Control Room.
 
-> **Verification status:** Items marked **[VERIFY]** are assumptions until checked against the installed `harbor==0.25.*` (`harbor task init _tmp_harbor_check`). Owner: Abhishek, due **28 Nov 2026**. On verification, replace the marker with the confirmed behaviour and announce the change in team chat. See [`architecture.md` §15](./architecture.md#15-day-1-verification-items-owner-abhishek-due-28-nov).
+> **Verification status (Gate 1, 28 Nov 2026):** Verified against **`harbor==0.25.0`** on Windows 11 + Docker Desktop using `tests/fixtures/sample_task/click-00-manual-sample`: `nop` → `0.0` (~28 s) and `oracle` → `1.0` (~34 s), `exception_info: null` in both trials. Facts below come from those runs and Harbor 0.25.0's own task-config model and CLI. Anything still marked **[VERIFY]** is not yet confirmed; do not build on it. See [`architecture.md` §15](./architecture.md#15-day-1-verification-items-owner-abhishek-due-28-nov).
 
 **v2 changes vs v1:** shallow-fetch Dockerfile (no future upstream history), pinned `pytest`, node-ID-exact reward plugin instead of JUnit parsing, `verifier_summary.json` schema, `--continue-on-collection-errors`, deterministic env vars, `task_id` regex, package validation checklist. Rationale: [`architecture.md` §14](./architecture.md#14-architecture-decision-records-adrs).
 
@@ -36,11 +36,11 @@ Each task lives in `artifacts/tasks/<task_id>/`.
 "FIXED TEMPLATE" files live in `task_factory/templates/harbor/` and are rendered with **only** validated values (`base_commit`, `task_id`, `axis`, `difficulty`, pinned versions). They are **never** produced or edited by an LLM (ADR-05).
 
 ### 1.1 Isolation Rules
-1. **No leakage via the image:** `environment/Dockerfile` contains no `COPY`/`ADD` and no reference to `solution` or `tests`. Harbor provides `/tests` only at verification time and `/solution` only for `-a oracle`. **[VERIFY: mount vs copy, and exact paths]**
+1. **No leakage via the image:** `environment/Dockerfile` contains no `COPY`/`ADD` and no reference to `solution` or `tests`. **Verified:** Harbor **copies** (`upload_dir`, not a bind mount) the package `tests/` directory to `/tests` only for the verifier step, and `solution/` to `/solution` only for `-a oracle`. `/logs/verifier/` is downloaded afterwards into `<trial_dir>/verifier/`. With the default `[verifier].environment_mode = "shared"` the verifier runs in the agent's container, so `test.sh` sees the agent's `/app`.
 2. **No future history:** the image contains exactly one commit (`base_commit`) fetched with `--depth 1`; the remote is removed. The evaluated agent cannot `git log` its way to later upstream code.
 3. **No spoilers in `instruction.md`:** never references `test_feature_*`, `fail_to_pass`, `pass_to_pass`, node IDs, or diff markers; never pastes patch code (declared public signatures excepted).
 4. **Complete spec in `instruction.md`:** every literal, exception type, flag name, and public symbol asserted by the tests must be stated in `instruction.md` (spec–test consistency rule). A task that tests something the instruction does not specify is rejected.
-5. **LF + UTF-8 without BOM** for every file in the package; `.sh` files committed with the executable bit (`git update-index --chmod=+x`). **[VERIFY: whether Harbor execs scripts directly or via `bash`]**
+5. **LF + UTF-8 without BOM** for every file in the package; **Verified:** Harbor runs `chmod +x` (as root) on `.sh` scripts and then executes them **directly**, so the `#!/usr/bin/env bash` shebang and LF endings are mandatory (a CRLF shebang fails). The Git executable bit is therefore not required by Harbor; we still commit `.sh` files with it (`git update-index --chmod=+x`) for local use.
 
 ---
 
@@ -75,7 +75,11 @@ cpus = 2
 memory_mb = 4096
 ```
 
-**[VERIFY]** Placement of `base_commit` (`[metadata]` vs top level), whether unknown `[metadata]` keys are allowed, and whether an internet toggle exists for agent/verifier phases. Required keys reported by `harbor task init` that are missing above must be added here first, then in the template.
+**Verified (Harbor 0.25.0 task-config model, schema `1.4`):**
+- `version = "1.0"` is accepted (Harbor renames it to `schema_version`). No other top-level keys are required.
+- `[metadata]` is a free-form table (`dict[str, Any]`): `base_commit`, `axis`, `task_id` and our other custom keys are accepted as-is. `validate_package()` additionally requires the table to exist and be non-empty.
+- `[verifier]` without `environment_mode` (and without a verifier `environment`) defaults to **`"shared"`**, which is required: `test.sh` must run inside the agent's container to grade its `/app`. Do not add a separate verifier environment.
+- `[environment].network_mode` exists with values `"public"` (default), `"no-network"`, `"allowlist"` (the old `allow_internet` field is deprecated); `[agent]`/`[verifier]` can override it per phase. Our tasks currently use the default. **[VERIFY before enabling]** that `network_mode = "no-network"` still lets the image build (it clones click) and passes `nop`/`oracle`.
 
 ### 2.2 `environment/Dockerfile` (fixed template)
 
@@ -309,14 +313,32 @@ harbor run -p artifacts/tasks/<task_id> -a nop    -k 1 -o artifacts/harbor_runs/
 harbor run -p artifacts/tasks/<task_id> -a oracle -k 1 -o artifacts/harbor_runs/<run_id>/<task_id>/harbor_oracle --no-delete -y
 ```
 
-Output dirs are **unique per run/task/mode** (never shared). **[VERIFY: layout of job/trial folders under `-o`]**
+Output dirs are **unique per run/task/mode** (never shared). **Verified layout (Harbor 0.25.0)** — `harbor_runner` requires exactly one job dir and exactly one `<task_id>__*` trial dir:
+
+```text
+<out_dir>/                                    # -o; unique per run/task/mode (harbor_runner resets it)
+└── 2026-11-28__22-42-32/                     # job dir: <YYYY-MM-DD__HH-MM-SS>
+    ├── result.json                           # job stats: n_completed/errored trials, reward_stats
+    ├── config.json  lock.json  job.log
+    └── click-00-manual-sample__jsLiMEu/      # trial dir: <task_name>__<random suffix>
+        ├── result.json                       # verifier_result.rewards.reward, exception_info, timings
+        ├── config.json  lock.json  trial.log
+        ├── agent/                            # agent logs (empty for nop)
+        ├── artifacts/manifest.json
+        └── verifier/                         # downloaded from the container's /logs/verifier
+            ├── reward.txt  verifier_summary.json  test_results.json  pytest.log
+            └── test-stdout.txt               # stdout of tests/test.sh (Harbor-captured)
+```
+
+`harbor run` exits non-zero only for CLI/config errors (not for low rewards); a non-zero exit is always treated as a validation error. On Windows, Harbor writes `result.json` with CRLF; evidence copies are LF-normalized.
 
 **Acceptance (computed from `verifier_summary.json`, ADR-11):**
 | Mode | Accepted when |
 | :--- | :--- |
 | `harbor_nop` | `status == "ok"` ∧ `p2p_passed == p2p_total` ∧ `f2p_passed == 0` ∧ `reward == 0.0` |
-| `harbor_oracle` | `status == "ok"` ∧ `reward == 1.0` |
-| `mutant` (P1) | `reward < 1.0`; a **meaningful kill** additionally has `p2p_passed == p2p_total` |
+| `harbor_oracle` | `status == "ok"` ∧ `reward == 1.0` ∧ `f2p_passed == f2p_total` ∧ `p2p_passed == p2p_total` |
+| `mutant` (P1) | `status == "ok"` ∧ `reward < 1.0`; a **meaningful kill** additionally has `p2p_passed == p2p_total` |
+| *all Harbor modes* | additionally: trial `result.json` `exception_info` is `null`, `harbor run` exited `0`, and `reward.txt`, `verifier_summary.json` and Harbor's `verifier_result.rewards.reward` agree |
 | `stage1_base` / `stage1_oracle` | Same rules as `harbor_nop` / `harbor_oracle`, executed in the sandbox |
 
 ---

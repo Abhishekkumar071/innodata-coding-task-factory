@@ -144,15 +144,16 @@ flowchart TD
 
 ## 6. Stage 2 — Harbor Gate
 
-- `harbor_runner` invokes the Harbor CLI as a **subprocess** (`HARBOR_BIN`, list args, `shell=False`). Harbor is installed in an isolated tool env (`pipx`/`uv tool`) to avoid dependency conflicts with FastAPI/Pydantic.
+- `harbor_runner` invokes the Harbor CLI as a **subprocess** (`HARBOR_BIN`, list args, `shell=False`). Harbor is installed in an isolated tool env (`pipx`/`uv tool`/a dedicated venv) to avoid dependency conflicts with FastAPI/Pydantic — and because **`harbor==0.25.0` requires Python ≥ 3.12** while the factory targets Python 3.11+.
 - **Unique output dir per invocation:** `artifacts/harbor_runs/<run_id>/<task_id>/<mode>[_<mutant_id>]/`. v1 shared `artifacts/harbor_runs/nop` across tasks — parallel runs could collide and "latest directory" parsing could read another task's reward.
 - **Acceptance is computed from `verifier_summary.json`, not `reward.txt` alone:**
   - `nop` accepted ⇔ `status == "ok"` ∧ `p2p_passed == p2p_total` ∧ `f2p_passed == 0` ∧ `reward == 0.0`.
-  - `oracle` accepted ⇔ `status == "ok"` ∧ `reward == 1.0`.
+  - `oracle` accepted ⇔ `status == "ok"` ∧ `reward == 1.0` ∧ all f2p and p2p passed.
+  - Every Harbor mode also requires `exception_info == null`, exit code `0`, and consistent rewards across `reward.txt` / `verifier_summary.json` / Harbor's trial result.
   - Rationale: a broken environment also yields `0.0`; without the breakdown, a crashed `nop` would look like a pass.
 - **Parallelism:** `HARBOR_MAX_PARALLEL` (default `2`; Docker Desktop on a laptop cannot hold more `2 CPU / 4 GB` containers). The **first** Harbor run of a batch runs alone to warm the image cache; the rest run in parallel. All task Dockerfiles are byte-identical → one image build per batch.
-- **Evidence copy:** after each run, copy `reward.txt`, `verifier_summary.json`, `test_results.json`, `pytest.log`, and Harbor's own job/trial result files into `artifacts/validation_evidence/<task_id>/<mode>/`.
-- **Platform:** Stage 2 is run on Linux or **WSL2** for evidence generation. Native-Windows Harbor is "best effort" (verify on Day 1; see Section 15).
+- **Evidence copy:** after each run, copy `reward.txt`, `verifier_summary.json`, `test_results.json`, `pytest.log`, `test-stdout.txt`, `trial.log`, trial `result.json` (→ `trial_result.json`), job `result.json` (→ `job_result.json`) and `job.log` into `artifacts/validation_evidence/<task_id>/<mode>/`, plus `harbor_cli.log` (command, exit code, stdout/stderr) and `outcome.json` (the `ValidationOutcome` + error list). Output layout: [`TASK_INTERFACE.md` §3](./TASK_INTERFACE.md#3-official-validation-commands--acceptance).
+- **Platform (verified 28 Nov):** native Windows `harbor run` works with Docker Desktop (Gate 1 `nop`/`oracle` ran natively); Linux and WSL2 work too. Judges are expected to use Linux.
 
 ---
 
@@ -322,8 +323,17 @@ New ADRs are proposed in a PR touching this table and must be approved by Abhish
 
 ## 15. Day-1 Verification Items (Owner: Abhishek, due 28 Nov)
 
-These are **assumptions** until verified against the installed `harbor==0.25.*`. Record results in [`TASK_INTERFACE.md`](./TASK_INTERFACE.md):
-**Resolved 28 Nov:** item 7 — click `8.5.1` @ `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1`, `pytest==9.0.2` (click `uv.lock`), image needs `less`; sandbox baseline `2434 passed, 24 skipped, 1 xfailed, 31000 deselected` (stress marker), stable across 3 runs.
+**Status (Gate 1, 28 Nov): items 1–4, 6 and 7 resolved against `harbor==0.25.0`; item 5 partly resolved** (details in [`TASK_INTERFACE.md`](./TASK_INTERFACE.md)). Gate 1 runs: `nop` → `0.0` (~28 s), `oracle` → `1.0` (~34 s), no exceptions, Windows 11 + Docker Desktop.
+
+- **1 → resolved:** `version = "1.0"` accepted (mapped to `schema_version`); `[metadata]` is free-form, so `base_commit` lives there; `[verifier]` defaults to `environment_mode = "shared"`.
+- **2 → resolved:** Harbor `chmod +x`es `.sh` scripts and executes them directly (shebang + LF required; Git `+x` bit not required).
+- **3 → resolved:** `tests/` and `solution/` are copied (`upload_dir`) to `/tests` and `/solution`; `/logs/verifier` is downloaded to `<trial>/verifier/`.
+- **4 → resolved:** `<out>/<YYYY-MM-DD__HH-MM-SS>/<task_id>__<suffix>/` with job- and trial-level `result.json`.
+- **5 → partly resolved:** `[environment].network_mode` (`public` default, `no-network`, `allowlist`) exists in schema `1.4`; enabling `no-network` for our tasks is still **[VERIFY]**.
+- **6 → resolved:** native Windows works with Docker Desktop. Note: `harbor==0.25.0` needs **Python ≥ 3.12** in its own tool environment.
+- **7 → resolved:** click `8.5.1` @ `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1`, `pytest==9.0.2` (click `uv.lock`), image needs `less`; sandbox baseline `2434 passed, 24 skipped, 1 xfailed, 31000 deselected` (stress marker), stable across 3 runs.
+
+Original questions (kept for the record):
 
 1. Exact `task.toml` schema from `harbor task init` — where `base_commit`/metadata keys live; any required keys missing from our template.
 2. How Harbor invokes `tests/test.sh` and `solution/solve.sh` (via `bash` or direct exec → does the `+x` bit matter?).
@@ -399,7 +409,7 @@ flowchart LR
 | Risk | Likelihood | Impact | Mitigation | Owner |
 | :--- | :-: | :-: | :--- | :--- |
 | Harbor 0.25.x schema/behaviour differs from our template | Medium | High | Day-1 verification (Section 15) + manual sample task by 28 Nov | Abhishek |
-| Native-Windows Harbor/Docker issues | Medium | High | Stage 2 evidence runs on WSL2/Linux | Abhishek |
+| Native-Windows Harbor/Docker issues | Low (Gate 1 passed natively) | High | Keep WSL2/Linux as fallback; final evidence re-run on Linux | Abhishek |
 | LLM generates tasks that fail Stage 1 repeatedly | High | High | Over-generate (+2), whole-file edits, repair loop with verifier summary, prompt tuning days | Alok |
 | Schedule slip (Gate 1 not met on 26 Nov) | **Occurred** | High | Re-baselined plan from 27 Nov; stubs + fakes so members are unblocked | All |
 | API key/quota exhausted near deadline | Medium | High | Record cache from first good run; replay mode | Alok |

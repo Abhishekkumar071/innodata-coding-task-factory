@@ -1,0 +1,12 @@
+{
+    "task": {
+        "path": "tests\\fixtures\\sample_task\\click-00-manual-sample"
+    },
+    "trial_name": "click-00-manual-sample__JaPnjbA",
+    "trials_dir": "artifacts\\harbor_runs\\gate1\\oracle\\2026-11-28__22-43-25",
+    "environment": {
+        "type": "docker",
+        "delete": false
+    },
+    "job_id": "b363fb38-9d29-464c-a3b3-c38149e3799b"
+}
