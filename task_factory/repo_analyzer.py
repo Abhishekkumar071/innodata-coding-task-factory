@@ -6,7 +6,10 @@ Owner: Alok Tiwari. Contract: ``docs/IMPLEMENTATION.md`` §4.4, ``docs/architect
   ``core.autocrlf=false`` / ``core.eol=lf`` and leaves it checked out at ``CLICK_BASE_COMMIT``.
 * :func:`analyze_repo` verifies the mirror (exact SHA, clean tree) and builds a
   :class:`RepoSnapshot`: an AST symbol map of ``src/click/**/*.py``, the test file index, and
-  the upstream ``CHANGES.rst`` entries added after the base commit (novelty guard input).
+  the upstream ``CHANGES.md`` entries added after the base commit (novelty guard input). The
+  upstream side comes from the committed snapshot ``settings.upstream_changes_path``
+  (``artifacts/upstream/CHANGES.md``, reproducible offline); the mirror's ``origin`` ref is the
+  fallback when that file is unset or missing.
 
 Repository code is only ever *parsed* with :mod:`ast`; it is never imported or executed.
 Baseline test collection is not done here (``sandbox_precheck.collect_baseline``, Mrityunjay).
@@ -15,6 +18,7 @@ Baseline test collection is not done here (``sandbox_precheck.collect_baseline``
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import logging
 import os
@@ -36,17 +40,25 @@ MIRROR_DIRNAME = "click-mirror"
 UPSTREAM_CACHE_DIRNAME = "upstream_features"
 SOURCE_ROOT = "src/click"
 TESTS_ROOT = "tests"
-CHANGELOG_FILE = "CHANGES.rst"
+CHANGELOG_FILE = "CHANGES.md"  # click >= 8.2 (pinned 8.5.1) uses MyST Markdown
 UPSTREAM_REFS = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
 GIT_TIMEOUT_SEC = 120
 GIT_CLONE_TIMEOUT_SEC = 900
 _MAX_DOC_HEAD = 200
-_UPSTREAM_CACHE_VERSION = 1
+_UPSTREAM_CACHE_VERSION = 2
 
 _SHA_RE = re.compile(SHA_PATTERN)
 _BULLET_RE = re.compile(r"^[-*]\s+(.*\S)\s*$")
-_RST_ROLE_RE = re.compile(r":(?:issue|pr|ghsa|user|cve):`[^`]*`")
+# Reference roles carry only tracker links: drop them entirely, both MyST ({pr}`3877`) and RST
+# (:pr:`3877`) spellings.
+_REFERENCE_ROLES = "issue|pr|ghsa|user|cve|pep"
+_REFERENCE_ROLE_RE = re.compile(
+    rf"\{{(?:{_REFERENCE_ROLES})\}}`[^`]*`|:(?:{_REFERENCE_ROLES}):`[^`]*`"
+)
+# Content roles name an API ({attr}`Parameter.spec`, :class:`~click.Option`): keep the name as
+# inline code, because the upstream novelty guard matches exactly these names.
+_CONTENT_ROLE_RE = re.compile(r"(?:\{[a-z]+\}|:[a-z]+(?::[a-z]+)?:)`~?([^`]*)`")
 _OVERLOAD_NAMES = {"overload", "typing.overload", "t.overload", "typing_extensions.overload"}
 
 
@@ -222,17 +234,21 @@ def _doc_head(node: ast.AST) -> str:
 
 # ---------------------------------------------------------------------- upstream changelog
 def parse_changelog_entries(text: str) -> list[str]:
-    """Return the bullet entries of an RST changelog as normalized one-line strings.
+    """Return the bullet entries of a Markdown (MyST) or RST changelog as one-line strings.
 
-    Continuation lines are joined, RST issue/PR roles are removed, whitespace is collapsed.
+    Continuation lines are joined; reference roles (``{pr}`1```, ``:issue:`2```) are removed;
+    content roles (``{attr}`Parameter.spec```) become inline code (```Parameter.spec```);
+    whitespace is collapsed.
     """
     entries: list[str] = []
     current: list[str] | None = None
 
     def flush() -> None:
         if current:
-            line = " ".join(" ".join(current).split())
-            line = " ".join(_RST_ROLE_RE.sub("", line).split()).strip()
+            line = " ".join(current)
+            line = _REFERENCE_ROLE_RE.sub("", line)
+            line = _CONTENT_ROLE_RE.sub(lambda m: f"`{m.group(1)}`", line)
+            line = " ".join(line.split()).strip()
             if line:
                 entries.append(line)
 
@@ -251,26 +267,63 @@ def parse_changelog_entries(text: str) -> list[str]:
 
 
 def _upstream_features(mirror: Path, base_commit: str) -> list[str]:
-    """Changelog entries present upstream but not at ``base_commit`` (pinned per base SHA).
+    """Changelog entries present upstream but not in ``base_commit``'s ``CHANGES.md``.
 
-    The first computation is cached in ``<CACHE_DIR>/upstream_features/<base_commit>.json`` and
-    reused afterwards so prompts (and therefore LLM cache keys) stay stable even if upstream
-    moves on.
+    Upstream source, in order:
+
+    1. ``settings.upstream_changes_path`` (committed ``artifacts/upstream/CHANGES.md``) when it
+       is set and exists - offline and identical on every machine, so prompts and LLM cache keys
+       are reproducible for replay. A cached result is reused only while the snapshot's SHA-256
+       is unchanged.
+    2. Otherwise the mirror's ``origin`` ref. The first result is pinned in the cache for this
+       base commit and reused even if upstream later moves on.
+
+    The result is cached in ``<CACHE_DIR>/upstream_features/<base_commit>.json``.
     """
-    cache_file = Path(get_settings().cache_dir) / UPSTREAM_CACHE_DIRNAME / f"{base_commit}.json"
-    cached = _read_upstream_cache(cache_file, base_commit)
+    settings = get_settings()
+    cache_file = Path(settings.cache_dir) / UPSTREAM_CACHE_DIRNAME / f"{base_commit}.json"
+
+    snapshot_text: str | None = None
+    raw_path = getattr(settings, "upstream_changes_path", None)
+    if raw_path:
+        snapshot_path = Path(raw_path)
+        if snapshot_path.is_file():
+            try:
+                snapshot_text = snapshot_path.read_bytes().decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise RepoStateError(f"Cannot read upstream changelog {snapshot_path}: {exc}") \
+                    from None
+        else:
+            logger.warning("upstream_changes_path %s not found; falling back to the mirror",
+                           snapshot_path)
+
+    if snapshot_text is not None:
+        source = "snapshot"
+        source_id = hashlib.sha256(snapshot_text.encode("utf-8")).hexdigest()
+        upstream_ref: str | None = str(raw_path)
+    else:
+        source, source_id = "mirror", None  # pinned: any cached mirror result is reused
+    cached = _read_upstream_cache(cache_file, base_commit, source, source_id)
     if cached is not None:
         return cached
 
-    upstream_ref, upstream_sha = _resolve_upstream(mirror)
-    if upstream_sha is None:
-        logger.warning("No upstream ref (%s) in mirror; upstream novelty index is empty",
-                       ", ".join(UPSTREAM_REFS))
-        return []
-    base_entries = set(parse_changelog_entries(_show_file(mirror, base_commit, CHANGELOG_FILE)))
+    if snapshot_text is None:
+        upstream_ref, upstream_sha = _resolve_upstream(mirror)
+        if upstream_sha is None:
+            logger.warning("No upstream changelog snapshot and no upstream ref (%s) in mirror; "
+                           "upstream novelty index is empty", ", ".join(UPSTREAM_REFS))
+            return []
+        snapshot_text = _show_file(mirror, upstream_sha, CHANGELOG_FILE)
+        source_id = upstream_sha
+
+    base_text = _show_file(mirror, base_commit, CHANGELOG_FILE)
+    if not base_text:
+        logger.warning("%s missing at base %s; every upstream entry counts as new",
+                       CHANGELOG_FILE, base_commit[:12])
+    base_entries = set(parse_changelog_entries(base_text))
     features: list[str] = []
     seen: set[str] = set()
-    for entry in parse_changelog_entries(_show_file(mirror, upstream_sha, CHANGELOG_FILE)):
+    for entry in parse_changelog_entries(snapshot_text):
         if entry not in base_entries and entry not in seen:
             seen.add(entry)
             features.append(entry)
@@ -278,15 +331,18 @@ def _upstream_features(mirror: Path, base_commit: str) -> list[str]:
     payload = {
         "cache_format": _UPSTREAM_CACHE_VERSION,
         "base_commit": base_commit,
+        "source": source,
+        "source_id": source_id,
         "upstream_ref": upstream_ref,
-        "upstream_sha": upstream_sha,
         "features": features,
     }
     _write_json_lf(cache_file, payload)
     return features
 
 
-def _read_upstream_cache(path: Path, base_commit: str) -> list[str] | None:
+def _read_upstream_cache(path: Path, base_commit: str, source: str,
+                         source_id: str | None) -> list[str] | None:
+    """Cached feature list, or ``None`` if absent, invalid, or built from another source."""
     if not path.is_file():
         return None
     try:
@@ -294,11 +350,15 @@ def _read_upstream_cache(path: Path, base_commit: str) -> list[str] | None:
     except (OSError, ValueError):
         logger.warning("Ignoring unreadable upstream cache %s", path)
         return None
-    features = data.get("features") if isinstance(data, dict) else None
-    if (data.get("base_commit") != base_commit or not isinstance(features, list)
-            or not all(isinstance(f, str) for f in features)):
-        logger.warning("Ignoring invalid upstream cache %s", path)
+    if not isinstance(data, dict):
         return None
+    features = data.get("features")
+    if (data.get("cache_format") != _UPSTREAM_CACHE_VERSION
+            or data.get("base_commit") != base_commit or data.get("source") != source
+            or not isinstance(features, list) or not all(isinstance(f, str) for f in features)):
+        return None
+    if source_id is not None and data.get("source_id") != source_id:
+        return None  # the committed snapshot changed: recompute
     return features
 
 

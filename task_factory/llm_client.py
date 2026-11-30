@@ -1,25 +1,60 @@
-"""Thin LLM wrapper: structured JSON output, retries, and a record/replay cache.
+"""LLM client: structured JSON output, retries, primary -> fallback providers, record/replay.
 
 Owner: Alok Tiwari. Contract: ``docs/IMPLEMENTATION.md`` §4.4, ADR-08.
 
 Every LLM call in the factory goes through :meth:`LLMClient.complete_json`, which
 
-1. derives a deterministic cache key from provider + model + temperature + prompts + schema,
+1. derives a deterministic cache key from the PRIMARY provider + model + temperature + prompts
+   + schema (the logical request; independent of which provider finally answers),
 2. serves the call from ``LLM_CACHE_DIR`` in ``replay`` mode (no API key, no network),
-3. otherwise calls the provider transport, retrying with jittered exponential backoff on
-   transport errors **and** on invalid JSON / schema-validation failures (the validation
-   error is fed back to the model on the retry),
-4. validates the response with the caller's Pydantic schema and, in ``record`` mode,
-   persists the request/response pair (never headers or keys) for later replay.
+3. otherwise asks the **primary** provider, with bounded retries (``1 + LLM_MAX_RETRIES``
+   attempts, jittered exponential backoff) on transient errors and on invalid JSON /
+   schema-validation failures (the validation error is fed back to the model),
+4. if the primary is exhausted by a *recoverable* failure and a **fallback** provider is
+   configured, asks the fallback once, sequentially, with the same logical request and the
+   same bounded retry policy,
+5. validates the answer with the caller's Pydantic schema (invalid output is never returned)
+   and, in ``record`` mode, persists the request/response pair (never keys or headers).
 
-Provider SDK selection is Decision D1 (Abhishek). Until it is announced no SDK is wired in:
-``live``/``record`` calls that actually need the provider raise :class:`LLMError` explaining
-that, while ``replay`` mode and :class:`FakeLLM` work fully.
+Providers (all implement :class:`Transport` and return the model's raw text; provider-specific
+objects never leave this module):
+
+* ``groq``        - Groq's OpenAI-compatible Chat Completions REST API via ``httpx``.
+* ``google-genai`` (aliases ``gemini``, ``google``) - Google Gemini via the google-genai SDK.
+
+Failure handling per provider attempt:
+
+==============================================  ======================  =====================
+Failure                                          Retry same provider     Then fallback?
+==============================================  ======================  =====================
+HTTP 429, 408, 5xx, timeout, connection error    yes (bounded)           yes
+invalid / empty / malformed JSON output          yes, with feedback      yes
+HTTP 401 / 403 (auth), 404 (unknown model)       no -> ``ConfigError``   no
+HTTP 400 / 422 / other 4xx (invalid request)     no -> ``LLMError``      no
+missing key / unsupported provider               no -> ``ConfigError``   no
+==============================================  ======================  =====================
+
+If every configured provider fails, an ``LLMError`` (or ``LLMResponseInvalid`` when all of them
+returned invalid output) names each provider and its failure category; API keys are redacted
+from every message, log line and cache entry.
+
+Configuration (``config.get_settings()``; the only place env vars are read):
+
+* primary: ``LLM_PROVIDER``, ``LLM_MODEL``, ``LLM_API_KEY``,
+* fallback: ``LLM_FALLBACK_ENABLED``, ``LLM_FALLBACK_PROVIDER``, ``LLM_FALLBACK_MODEL``,
+  ``LLM_FALLBACK_API_KEY`` - read with ``getattr`` defaults, so the fallback stays disabled
+  until these settings exist in ``config.py``,
+* shared: ``LLM_MODE``, ``LLM_TEMPERATURE``, ``LLM_TIMEOUT_SEC``, ``LLM_MAX_RETRIES``,
+  ``LLM_MAX_PARALLEL``, ``LLM_CACHE_DIR``.
+
+SDK/HTTP libraries are imported lazily on the first real call, so ``replay`` mode and
+:class:`FakeLLM` need neither network libraries nor API keys.
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -29,6 +64,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, get_args
 
@@ -52,12 +88,22 @@ _BACKOFF_CAP_SEC = 30.0
 _PROMPT_SECTION_RE = re.compile(r"^=== (SYSTEM|USER) ===[ \t]*$", re.MULTILINE)
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z_][a-z0-9_]*)\}\}")
 
+GENAI_PROVIDERS = frozenset({"google-genai", "gemini", "google"})
+GROQ_PROVIDERS = frozenset({"groq"})
+SUPPORTED_PROVIDERS = GENAI_PROVIDERS | GROQ_PROVIDERS
+GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# Failure categories (see the module docstring table).
+TRANSIENT_CATEGORIES = frozenset({"rate_limit", "server_error", "timeout", "network", "unknown"})
+INVALID_OUTPUT = "invalid_output"
+_CONFIG_CATEGORIES = frozenset({"auth", "not_found"})
+
 
 class Transport(Protocol):
-    """Provider adapter: sends one request and returns the raw text of the model's reply.
+    """Provider interface: sends one request and returns the raw text of the model's reply.
 
-    Raise :class:`LLMError` for non-retryable failures (e.g. authentication); any other
-    exception is treated as transient (rate limit, 5xx, timeout) and retried.
+    Raise :class:`LLMError`/:class:`ConfigError` for fatal problems; any other exception is
+    classified by :func:`classify_error` (HTTP status, timeout, network).
     """
 
     def __call__(
@@ -66,11 +112,47 @@ class Transport(Protocol):
     ) -> str: ...
 
 
+class ProviderError(Exception):
+    """An HTTP-level failure reported by a provider adapter (``code`` = HTTP status)."""
+
+    def __init__(self, provider: str, message: str, *, status: int | None = None) -> None:
+        super().__init__(f"{provider}: {message}")
+        self.provider = provider
+        self.code = status
+
+
+class _ProviderExhausted(Exception):
+    """Internal: one provider failed recoverably after all its attempts."""
+
+    def __init__(self, provider: str, category: str, detail: str, attempts: int) -> None:
+        super().__init__(f"{provider}: {category}")
+        self.provider = provider
+        self.category = category
+        self.detail = detail
+        self.attempts = attempts
+
+
+@dataclass
+class _ProviderSlot:
+    """One configured provider in the primary -> fallback chain (transport created lazily)."""
+
+    role: str  # "primary" | "fallback"
+    provider: str
+    model: str
+    factory: Callable[[], Transport] | None
+    transport: Transport | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def label(self) -> str:
+        return provider_display_name(self.provider)
+
+
 def compute_cache_key(
     *, provider: str, model: str, temperature: float, system: str, user: str,
     json_schema: Mapping[str, Any],
 ) -> str:
-    """Deterministic SHA-256 key over everything that influences the model's answer."""
+    """Deterministic SHA-256 key over everything that defines the logical request."""
     payload = {
         "v": CACHE_FORMAT_VERSION,
         "provider": provider,
@@ -85,7 +167,11 @@ def compute_cache_key(
 
 
 class LLMClient:
-    """Structured-output LLM client. Construct via :func:`get_llm_client`."""
+    """Structured-output LLM client with an optional fallback provider.
+
+    Construct via :func:`get_llm_client`. ``provider``/``model``/``transport_factory`` describe
+    the primary provider; ``fallback_*`` (all three required) add a fallback provider.
+    """
 
     def __init__(
         self,
@@ -99,6 +185,9 @@ class LLMClient:
         max_parallel: int = 3,
         cache_dir: Path | None = None,
         transport_factory: Callable[[], Transport] | None = None,
+        fallback_provider: str | None = None,
+        fallback_model: str | None = None,
+        fallback_transport_factory: Callable[[], Transport] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
         secrets: Sequence[str] = (),
@@ -109,6 +198,10 @@ class LLMClient:
             raise ConfigError(f"LLM mode {mode!r} requires a cache directory")
         if max_retries < 0:
             raise ConfigError("LLM max_retries must be >= 0")
+        fallback_parts = (fallback_provider, fallback_model, fallback_transport_factory)
+        if any(p is not None for p in fallback_parts) and not all(fallback_parts):
+            raise ConfigError("fallback_provider, fallback_model and fallback_transport_factory "
+                              "must be given together")
         self.provider = provider
         self.model = model
         self.mode: LLMMode = mode
@@ -116,24 +209,31 @@ class LLMClient:
         self.timeout_sec = float(timeout_sec)
         self.max_retries = int(max_retries)
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
-        self._transport_factory = transport_factory
-        self._transport: Transport | None = None
-        self._transport_lock = threading.Lock()
+        self._slots = [_ProviderSlot("primary", provider, model, transport_factory)]
+        if fallback_transport_factory is not None:
+            self._slots.append(_ProviderSlot("fallback", str(fallback_provider),
+                                             str(fallback_model), fallback_transport_factory))
         self._semaphore = threading.BoundedSemaphore(max(1, int(max_parallel)))
         self._sleep = sleep
         self._rng = rng or random.Random()
         self._secrets = tuple(s for s in secrets if s)
 
+    @property
+    def fallback_provider(self) -> str | None:
+        return self._slots[1].provider if len(self._slots) > 1 else None
+
     def __repr__(self) -> str:  # never include secrets
+        fallback = f", fallback={self.fallback_provider!r}" if self.fallback_provider else ""
         return (f"{type(self).__name__}(provider={self.provider!r}, model={self.model!r}, "
-                f"mode={self.mode!r})")
+                f"mode={self.mode!r}{fallback})")
 
     # ------------------------------------------------------------------ public API
     def complete_json(self, *, system: str, user: str, schema: type[T], purpose: str) -> T:
         """Return the model's answer parsed and validated as ``schema``.
 
-        Raises :class:`LLMError` on provider failure after retries or a replay cache miss,
-        and :class:`LLMResponseInvalid` when no attempt produced schema-valid JSON.
+        Raises :class:`ConfigError` for auth/configuration problems, :class:`LLMError` when
+        every provider failed (or on a replay cache miss), and :class:`LLMResponseInvalid` when
+        no provider produced schema-valid JSON.
         """
         json_schema = schema.model_json_schema()
         key = compute_cache_key(
@@ -162,77 +262,125 @@ class LLMClient:
                     "record this run first or switch LLM_MODE"
                 )
 
-        result, raw = self._call_with_retries(
-            system=system, user=user, schema=schema, json_schema=json_schema, purpose=purpose
-        )
+        result, raw, served_by = self._generate(system=system, user=user, schema=schema,
+                                                json_schema=json_schema, purpose=purpose)
         if self.mode == "record":
             self._write_cache(key, purpose=purpose, system=system, user=user,
-                              json_schema=json_schema, response=raw)
+                              json_schema=json_schema, response=raw, served_by=served_by)
         return result
 
-    # ------------------------------------------------------------------ internals
+    # ------------------------------------------------------------------ provider chain
+    def _generate(self, *, system: str, user: str, schema: type[T],
+                  json_schema: dict[str, Any], purpose: str) -> tuple[T, Any, _ProviderSlot]:
+        """Primary first; on a recoverable exhaustion, the fallback (sequentially)."""
+        failures: list[_ProviderExhausted] = []
+        for index, slot in enumerate(self._slots):
+            if index == 0:
+                logger.info("Primary LLM provider: %s (model %s) purpose=%s", slot.label,
+                            slot.model, purpose)
+            else:
+                logger.warning("Switching to fallback provider: %s (model %s) purpose=%s",
+                               slot.label, slot.model, purpose)
+            try:
+                result, data = self._call_with_retries(slot, system=system, user=user,
+                                                       schema=schema, json_schema=json_schema,
+                                                       purpose=purpose)
+            except _ProviderExhausted as exc:
+                failures.append(exc)
+                logger.warning("%s request failed: %s purpose=%s attempts=%d", slot.label,
+                               exc.category, purpose, exc.attempts)
+                continue
+            if index > 0:
+                logger.info("%s fallback request successful purpose=%s", slot.label, purpose)
+            return result, data, slot
+        raise self._all_failed(failures, purpose)
+
+    def _all_failed(self, failures: list[_ProviderExhausted], purpose: str) -> LLMError:
+        all_invalid = all(f.category == INVALID_OUTPUT for f in failures)
+        error_type = LLMResponseInvalid if all_invalid else LLMError
+        if len(failures) == 1:
+            only = failures[0]
+            verb = "returned invalid output" if all_invalid else "call failed"
+            message = (f"LLM {verb} for purpose={purpose!r} after {only.attempts} attempt(s) "
+                       f"({provider_display_name(only.provider)}: {only.category}): "
+                       f"{only.detail[:500]}")
+        else:
+            parts = "; ".join(
+                f"{provider_display_name(f.provider)}: {f.category} after {f.attempts} "
+                f"attempt(s) ({f.detail[:300]})" for f in failures)
+            message = f"All LLM providers failed for purpose={purpose!r}: {parts}"
+        logger.error("LLM request failed on every provider purpose=%s: %s", purpose,
+                     ", ".join(f"{f.provider}={f.category}" for f in failures))
+        return error_type(self._redact(message))
+
     def _call_with_retries(
-        self, *, system: str, user: str, schema: type[T], json_schema: dict[str, Any],
-        purpose: str,
+        self, slot: _ProviderSlot, *, system: str, user: str, schema: type[T],
+        json_schema: dict[str, Any], purpose: str,
     ) -> tuple[T, Any]:
+        """Bounded attempts on one provider; raises ``_ProviderExhausted`` when recoverable."""
         attempts = self.max_retries + 1
         prompt = user
-        last_problem = ""
-        last_invalid = False
+        category = "unknown"
+        problem = ""
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
             try:
                 with self._semaphore:
-                    text = self._send(purpose=purpose, system=system, user=prompt,
+                    text = self._send(slot, purpose=purpose, system=system, user=prompt,
                                       json_schema=json_schema)
             except (LLMError, ConfigError):  # fatal: auth/config problems are not retried
                 raise
-            # Provider SDK is not chosen yet (D1), so its transient error types (429/5xx/timeout)
-            # are unknown: any other exception from the transport is treated as retryable.
+            # SDK/HTTP exceptions share no base class: classify (status, timeout, network).
             except Exception as exc:  # noqa: BLE001
-                last_problem = self._redact(f"{type(exc).__name__}: {exc}")
-                last_invalid = False
-                logger.warning("LLM transport error purpose=%s attempt=%d/%d: %s",
-                               purpose, attempt, attempts, last_problem)
+                category = classify_error(exc)
+                problem = self._redact(f"{type(exc).__name__}: {exc}")
+                if category not in TRANSIENT_CATEGORIES:
+                    raise self._permanent_error(slot, category, exc, problem, purpose) from None
+                logger.warning("%s request failed: %s purpose=%s attempt=%d/%d", slot.label,
+                               category, purpose, attempt, attempts)
             else:
                 try:
                     data = _parse_json_text(text)
                     result = schema.model_validate(data)
                 except (ValueError, ValidationError) as exc:
-                    last_problem = self._redact(_short(exc))
-                    last_invalid = True
-                    logger.warning("LLM invalid response purpose=%s attempt=%d/%d: %s",
-                                   purpose, attempt, attempts, last_problem[:300])
-                    prompt = _with_feedback(user, last_problem)
+                    category = INVALID_OUTPUT
+                    problem = self._redact(_short(exc))
+                    logger.warning("%s returned invalid output purpose=%s attempt=%d/%d: %s",
+                                   slot.label, purpose, attempt, attempts, problem[:300])
+                    prompt = _with_feedback(user, problem)
                 else:
-                    logger.info("LLM call ok purpose=%s attempt=%d duration=%.2fs",
-                                purpose, attempt, time.monotonic() - started)
+                    logger.info("%s request successful purpose=%s attempt=%d latency=%.2fs",
+                                slot.label, purpose, attempt, time.monotonic() - started)
                     return result, data
             if attempt < attempts:
                 self._sleep(self._backoff(attempt))
+        raise _ProviderExhausted(slot.provider, category, problem, attempts)
 
-        if last_invalid:
-            raise LLMResponseInvalid(
-                f"LLM returned invalid output for purpose={purpose!r} after {attempts} "
-                f"attempt(s): {last_problem[:500]}"
-            )
-        raise LLMError(
-            f"LLM call failed for purpose={purpose!r} after {attempts} attempt(s): "
-            f"{last_problem[:500]}"
-        )
+    def _permanent_error(self, slot: _ProviderSlot, category: str, exc: BaseException,
+                         problem: str, purpose: str) -> Exception:
+        status = http_status(exc)
+        logger.error("%s request failed: %s (HTTP %s, not retried, no fallback) purpose=%s",
+                     slot.label, category, status, purpose)
+        message = (f"LLM provider {slot.provider!r} rejected the request for purpose={purpose!r} "
+                   f"(HTTP {status}, not retried): {problem[:500]}")
+        if category in _CONFIG_CATEGORIES:
+            hint = ("check the API key" if category == "auth" else "check the model name")
+            return ConfigError(f"{message} - {hint} for the {slot.role} LLM provider")
+        return LLMError(message)
 
-    def _send(self, *, purpose: str, system: str, user: str, json_schema: dict[str, Any]) -> str:
-        transport = self._get_transport()
+    def _send(self, slot: _ProviderSlot, *, purpose: str, system: str, user: str,
+              json_schema: dict[str, Any]) -> str:
+        transport = self._get_transport(slot)
         return transport(system=system, user=user, json_schema=json_schema,
                          temperature=self.temperature, timeout_sec=self.timeout_sec)
 
-    def _get_transport(self) -> Transport:
-        with self._transport_lock:
-            if self._transport is None:
-                if self._transport_factory is None:
-                    raise LLMError(f"No transport configured for LLM provider {self.provider!r}")
-                self._transport = self._transport_factory()
-            return self._transport
+    def _get_transport(self, slot: _ProviderSlot) -> Transport:
+        with slot.lock:
+            if slot.transport is None:
+                if slot.factory is None:
+                    raise LLMError(f"No transport configured for LLM provider {slot.provider!r}")
+                slot.transport = slot.factory()
+            return slot.transport
 
     def _backoff(self, attempt: int) -> float:
         base = min(_BACKOFF_CAP_SEC, _BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
@@ -243,6 +391,7 @@ class LLMClient:
             text = text.replace(secret, "***")
         return text
 
+    # ------------------------------------------------------------------ cache
     def _cache_path(self, key: str) -> Path:
         assert self.cache_dir is not None
         return self.cache_dir / f"{key}.json"
@@ -260,12 +409,15 @@ class LLMClient:
         return entry["response"]
 
     def _write_cache(self, key: str, *, purpose: str, system: str, user: str,
-                     json_schema: dict[str, Any], response: Any) -> None:
+                     json_schema: dict[str, Any], response: Any,
+                     served_by: _ProviderSlot) -> None:
         entry = {
             "cache_format": CACHE_FORMAT_VERSION,
             "key": key,
             "provider": self.provider,
             "model": self.model,
+            "served_by": {"provider": served_by.provider, "model": served_by.model,
+                          "role": served_by.role},
             "temperature": self.temperature,
             "purpose": purpose,
             "system": system,
@@ -276,7 +428,8 @@ class LLMClient:
         text = json.dumps(entry, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         text = self._redact(text)
         _atomic_write_lf(self._cache_path(key), text)
-        logger.info("LLM response recorded purpose=%s key=%s", purpose, key[:12])
+        logger.info("LLM response recorded purpose=%s key=%s served_by=%s", purpose, key[:12],
+                    served_by.provider)
 
 
 class FakeLLM(LLMClient):
@@ -284,7 +437,8 @@ class FakeLLM(LLMClient):
 
     ``responses`` maps a ``purpose`` to the replies returned in order. Each reply may be a
     Pydantic model, a JSON-serialisable ``dict``/``list``, a raw ``str`` (useful for invalid
-    JSON), or an exception instance to raise (non-``LLMError`` exceptions are retried).
+    JSON), or an exception instance to raise (non-``LLMError`` exceptions are classified like
+    provider errors).
     """
 
     def __init__(self, responses: Mapping[str, Sequence[Any]] | None = None, *,
@@ -305,7 +459,8 @@ class FakeLLM(LLMClient):
         with self._script_lock:
             return len(self._script.get(purpose, []))
 
-    def _send(self, *, purpose: str, system: str, user: str, json_schema: dict[str, Any]) -> str:
+    def _send(self, slot: _ProviderSlot, *, purpose: str, system: str, user: str,
+              json_schema: dict[str, Any]) -> str:
         with self._script_lock:
             self.calls.append({"purpose": purpose, "system": system, "user": user,
                                "schema": json_schema})
@@ -322,24 +477,192 @@ class FakeLLM(LLMClient):
         return json.dumps(reply)
 
 
-# ---------------------------------------------------------------------- factory
-def _build_transport(provider: str, model: str, api_key: str) -> Transport:
-    """Create the provider adapter selected by Decision D1.
+# ---------------------------------------------------------------------- error classification
+def http_status(exc: BaseException) -> int | None:
+    """HTTP status carried by an SDK/HTTP exception (``.code`` on google-genai ``APIError`` and
+    :class:`ProviderError`, ``.status_code`` or ``.response.status_code`` elsewhere)."""
+    candidates = (getattr(exc, "code", None), getattr(exc, "status_code", None),
+                  getattr(getattr(exc, "response", None), "status_code", None))
+    for value in candidates:
+        if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+            return value
+    return None
 
-    D1 has not been announced yet, so no SDK is wired in. Adding the chosen provider here is
-    the only change needed once it is (plus its dependency in ``pyproject.toml``, Abhishek).
+
+def category_for_status(status: int) -> str:
+    if status == 429:
+        return "rate_limit"
+    if status == 408:
+        return "timeout"
+    if status >= 500:
+        return "server_error"
+    if status in (401, 403):
+        return "auth"
+    if status == 404:
+        return "not_found"
+    return "invalid_request"
+
+
+def classify_error(exc: BaseException) -> str:
+    """Failure category: rate_limit | server_error | timeout | network | unknown (transient)
+    or auth | not_found | invalid_request (permanent)."""
+    status = http_status(exc)
+    if status is not None:
+        return category_for_status(status)
+    name = type(exc).__name__.lower()
+    if isinstance(exc, TimeoutError) or "timeout" in name:
+        return "timeout"
+    if isinstance(exc, ConnectionError) or any(
+            word in name for word in ("connect", "network", "transport", "protocol")):
+        return "network"
+    return "unknown"
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """Transient (retry, then fallback) vs. permanent client/auth error (fail fast)."""
+    return classify_error(exc) in TRANSIENT_CATEGORIES
+
+
+# ---------------------------------------------------------------------- providers
+def provider_display_name(provider: str) -> str:
+    normalized = provider.strip().lower()
+    if normalized in GROQ_PROVIDERS:
+        return "Groq"
+    if normalized in GENAI_PROVIDERS:
+        return "Gemini"
+    return provider
+
+
+def _require_supported_provider(provider: str, setting: str = "LLM_PROVIDER") -> str:
+    normalized = provider.strip().lower()
+    if normalized not in SUPPORTED_PROVIDERS:
+        raise ConfigError(
+            f"Unsupported {setting} {provider!r}; supported: "
+            f"{', '.join(sorted(SUPPORTED_PROVIDERS))}"
+        )
+    return normalized
+
+
+def _import(module: str, package_hint: str) -> Any:
+    try:
+        return importlib.import_module(module)
+    except ImportError:
+        raise ConfigError(f"{package_hint} is not installed; run pip install -e \".[dev]\"") \
+            from None
+
+
+class GroqProvider:
+    """Groq Chat Completions (OpenAI-compatible REST) via ``httpx``; JSON-object mode.
+
+    Groq's JSON mode does not take a schema, so the schema is appended to the system message;
+    the caller still validates the reply with Pydantic.
     """
-    raise LLMError(
-        f"LLM provider {provider!r} (model {model!r}) is not wired in yet: provider choice is "
-        "pending Decision D1. Use LLM_MODE=replay with a recorded cache, or FakeLLM in tests."
-    )
+
+    def __init__(self, model: str, api_key: str, *, http_client: Any | None = None,
+                 url: str = GROQ_CHAT_COMPLETIONS_URL) -> None:
+        if not model:
+            raise ConfigError("Groq model is not set")
+        if not api_key:
+            raise ConfigError("Groq API key is not set")
+        self._model = model
+        self._api_key = api_key
+        self._url = url
+        self._http = http_client if http_client is not None else _import(
+            "httpx", "httpx").Client()
+
+    def __repr__(self) -> str:
+        return f"GroqProvider(model={self._model!r})"
+
+    def __call__(self, *, system: str, user: str, json_schema: dict[str, Any],
+                 temperature: float, timeout_sec: float) -> str:
+        schema_text = json.dumps(json_schema, sort_keys=True, separators=(",", ":"))
+        payload = {
+            "model": self._model,
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": f"{system.rstrip()}\n\nReply with a single JSON "
+                                              f"object that conforms to this JSON Schema:\n"
+                                              f"{schema_text}"},
+                {"role": "user", "content": user},
+            ],
+        }
+        response = self._http.post(
+            self._url, json=payload, timeout=timeout_sec,
+            headers={"Authorization": f"Bearer {self._api_key}",
+                     "Content-Type": "application/json"},
+        )
+        status = int(response.status_code)
+        if status >= 400:
+            raise ProviderError("groq", f"HTTP {status}: {_error_message(response)}",
+                                status=status)
+        try:
+            content = response.json()["choices"][0]["message"].get("content")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return ""  # malformed body -> treated as invalid output (retry, then fallback)
+        return content if isinstance(content, str) else ""
 
 
+class GeminiProvider:
+    """Google Gemini via the google-genai SDK with native JSON-schema output."""
+
+    def __init__(self, model: str, api_key: str, *, client: Any | None = None) -> None:
+        if not model:
+            raise ConfigError("Gemini model is not set")
+        if not api_key:
+            raise ConfigError("Gemini API key is not set")
+        self._model = model
+        self._types = _import("google.genai.types", "google-genai")
+        self._client = client if client is not None else _import(
+            "google.genai", "google-genai").Client(api_key=api_key)
+
+    def __repr__(self) -> str:
+        return f"GeminiProvider(model={self._model!r})"
+
+    def __call__(self, *, system: str, user: str, json_schema: dict[str, Any],
+                 temperature: float, timeout_sec: float) -> str:
+        types = self._types
+        config = types.GenerateContentConfig(
+            system_instruction=system,
+            temperature=temperature,
+            response_mime_type="application/json",
+            response_json_schema=json_schema,
+            http_options=types.HttpOptions(timeout=max(1, int(timeout_sec * 1000))),  # ms
+        )
+        response = self._client.models.generate_content(model=self._model, contents=user,
+                                                        config=config)
+        text = getattr(response, "text", None)
+        return text if isinstance(text, str) else ""  # empty/blocked -> invalid output
+
+
+def _error_message(response: Any) -> str:
+    """Short provider error message from a JSON error body (never echoes request headers)."""
+    try:
+        body = response.json()
+        error = body.get("error", body) if isinstance(body, dict) else body
+        message = error.get("message") if isinstance(error, dict) else str(error)
+    except (ValueError, AttributeError, TypeError):
+        message = getattr(response, "text", "") or ""
+    return " ".join(str(message).split())[:300]
+
+
+def _build_transport(provider: str, model: str, api_key: str) -> Transport:
+    """Create the adapter for ``provider``. Imports SDK/HTTP libraries lazily."""
+    kind = _require_supported_provider(provider)
+    if kind in GROQ_PROVIDERS:
+        return GroqProvider(model, api_key)
+    return GeminiProvider(model, api_key)
+
+
+# ---------------------------------------------------------------------- factory
 def get_llm_client(mode: LLMMode | None = None) -> LLMClient:
     """Build the process LLM client from ``config.get_settings()``.
 
-    ``mode`` overrides ``LLM_MODE``. ``replay`` needs no API key; ``live``/``record`` fail
-    with :class:`ConfigError` on the first provider call if ``LLM_API_KEY`` is missing.
+    ``mode`` overrides ``LLM_MODE``. ``replay`` needs no API key and accepts any provider name
+    (it is only part of the cache key). ``live``/``record`` validate eagerly: supported primary
+    provider, non-empty ``LLM_MODEL`` and ``LLM_API_KEY``, and - when
+    ``LLM_FALLBACK_ENABLED`` - a supported fallback provider, model and key
+    (``ConfigError`` otherwise).
     """
     settings = get_settings()
     resolved_mode = mode or settings.llm_mode
@@ -349,12 +672,27 @@ def get_llm_client(mode: LLMMode | None = None) -> LLMClient:
     model = str(settings.llm_model)
     api_key = _secret_text(getattr(settings, "llm_api_key", None))
 
-    def transport_factory() -> Transport:
-        if not api_key:
-            raise ConfigError(f"LLM_API_KEY is not set (required for LLM_MODE={resolved_mode})")
-        return _build_transport(provider, model, api_key)
+    fallback_enabled = _as_bool(getattr(settings, "llm_fallback_enabled", False))
+    fb_provider = str(getattr(settings, "llm_fallback_provider", "") or "")
+    fb_model = str(getattr(settings, "llm_fallback_model", "") or "")
+    fb_key = _secret_text(getattr(settings, "llm_fallback_api_key", None))
 
-    return LLMClient(
+    if resolved_mode != "replay":
+        _require_supported_provider(provider)
+        if not model.strip():
+            raise ConfigError("LLM_MODEL is not set")
+        if not api_key:
+            raise ConfigError(f"LLM_API_KEY is not set (required for LLM_MODE={resolved_mode}; "
+                              "use LLM_MODE=replay to run without a key)")
+        if fallback_enabled:
+            _require_supported_provider(fb_provider, "LLM_FALLBACK_PROVIDER")
+            if not fb_model.strip():
+                raise ConfigError("LLM_FALLBACK_MODEL is not set (LLM_FALLBACK_ENABLED=true)")
+            if not fb_key:
+                raise ConfigError("LLM_FALLBACK_API_KEY is not set (LLM_FALLBACK_ENABLED=true)")
+
+    use_fallback = resolved_mode != "replay" and fallback_enabled
+    client = LLMClient(
         provider=provider,
         model=model,
         mode=resolved_mode,
@@ -363,9 +701,18 @@ def get_llm_client(mode: LLMMode | None = None) -> LLMClient:
         max_retries=int(settings.llm_max_retries),
         max_parallel=int(settings.llm_max_parallel),
         cache_dir=Path(settings.llm_cache_dir),
-        transport_factory=transport_factory,
-        secrets=(api_key,) if api_key else (),
+        transport_factory=lambda: _build_transport(provider, model, api_key),
+        fallback_provider=fb_provider if use_fallback else None,
+        fallback_model=fb_model if use_fallback else None,
+        fallback_transport_factory=(lambda: _build_transport(fb_provider, fb_model, fb_key))
+        if use_fallback else None,
+        secrets=tuple(k for k in (api_key, fb_key) if k),
     )
+    if resolved_mode != "replay":
+        logger.info("LLM client ready: primary=%s/%s fallback=%s", provider_display_name(provider),
+                    model, f"{provider_display_name(fb_provider)}/{fb_model}" if use_fallback
+                    else "disabled")
+    return client
 
 
 # ---------------------------------------------------------------------- prompt helpers
@@ -441,6 +788,12 @@ def _with_feedback(user: str, problem: str) -> str:
 
 def _short(exc: Exception) -> str:
     return " ".join(str(exc).split())
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _secret_text(value: Any) -> str:

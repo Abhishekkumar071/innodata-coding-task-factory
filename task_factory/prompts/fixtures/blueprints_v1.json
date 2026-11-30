@@ -1,0 +1,218 @@
+{
+  "accepted": [
+    {
+      "acceptance_criteria": [
+        "IntRange(0, 64, multiple_of=8) accepts 0, 8 and 64.",
+        "A value of 12 fails with exit code 2 and the message '12 is not a multiple of 8.'",
+        "multiple_of must be a positive int; IntRange(multiple_of=0) raises ValueError('multiple_of must be a positive integer').",
+        "With clamp=True an out-of-range value is clamped first and then checked for the multiple."
+      ],
+      "axis": "parameter-validation",
+      "difficulty": "easy",
+      "non_goals": [
+        "FloatRange support",
+        "Changing the range error message"
+      ],
+      "summary": "IntRange gains an optional multiple_of argument. Values that are inside the range but not an exact multiple are rejected with a clear error, so CLIs can require e.g. batch sizes in steps of 8 without a custom callback.",
+      "target_files": [
+        "src/click/types.py"
+      ],
+      "target_symbols": [
+        "click.types.IntRange",
+        "click.types._NumberRangeBase.convert"
+      ],
+      "task_id": "click-01-intrange-multiple-of",
+      "title": "Add a multiple_of constraint to IntRange"
+    },
+    {
+      "acceptance_criteria": [
+        "With allow_prefix_match=True, 'cli sta' runs the 'status' subcommand.",
+        "An exact name always wins over a prefix match.",
+        "An ambiguous prefix exits with code 2 and the message \"Ambiguous command 'st': could be start, status.\"",
+        "The default (False) keeps the existing behaviour unchanged."
+      ],
+      "axis": "command-routing",
+      "difficulty": "medium",
+      "non_goals": [
+        "Fuzzy or typo-tolerant matching",
+        "Prefix matching for options"
+      ],
+      "summary": "Group gains an allow_prefix_match flag. When enabled, a unique prefix of a subcommand name dispatches to that subcommand; an ambiguous prefix fails with a usage error that names the candidates.",
+      "target_files": [
+        "src/click/core.py"
+      ],
+      "target_symbols": [
+        "click.core.Group.__init__",
+        "click.core.Group.resolve_command"
+      ],
+      "task_id": "click-03-group-prefix-matching",
+      "title": "Allow unambiguous prefix matching of subcommands"
+    },
+    {
+      "acceptance_criteria": [
+        "help_section_order=('usage', 'epilog', 'options') renders the epilog before the Options section.",
+        "Sections omitted from the sequence are not rendered.",
+        "An unknown section name raises ValueError(\"unknown help section 'footer'\") when the command is created.",
+        "The default order matches the current output byte for byte."
+      ],
+      "axis": "formatting-termui",
+      "difficulty": "easy",
+      "non_goals": [
+        "Custom user-defined sections"
+      ],
+      "summary": "Command accepts help_section_order, a sequence naming the help sections (usage, help, options, epilog) in the order they are rendered, so CLIs can for example print the epilog before the options.",
+      "target_files": [
+        "src/click/core.py"
+      ],
+      "target_symbols": [
+        "click.core.Command.__init__",
+        "click.core.Command.format_help"
+      ],
+      "task_id": "click-04-help-section-order",
+      "title": "Configurable order of help page sections"
+    },
+    {
+      "acceptance_criteria": [
+        "With envvar='APP_TOKEN' and fallback_envvars=['TOKEN'], only TOKEN set gives its value.",
+        "When both are set the primary APP_TOKEN wins.",
+        "ctx.get_parameter_source('token') is ParameterSource.ENVIRONMENT for a fallback value.",
+        "A command-line value still wins over both variables."
+      ],
+      "axis": "context-envvar",
+      "difficulty": "medium",
+      "non_goals": [
+        "Deprecation warnings for fallback names"
+      ],
+      "summary": "Option accepts fallback_envvars, a list of deprecated variable names consulted only when none of the primary envvar names is set. The value source is still reported as ParameterSource.ENVIRONMENT.",
+      "target_files": [
+        "src/click/core.py"
+      ],
+      "target_symbols": [
+        "click.core.Option.__init__",
+        "click.core.Option.resolve_envvar_value"
+      ],
+      "task_id": "click-06-envvar-fallback-names",
+      "title": "Fallback environment variable names for options"
+    },
+    {
+      "acceptance_criteria": [
+        "Result.elapsed_seconds is a float greater than or equal to 0.",
+        "It is set when the command raises an exception.",
+        "It is set when the command calls sys.exit.",
+        "Result objects created directly without the new argument default it to 0.0."
+      ],
+      "axis": "testing-completion",
+      "difficulty": "easy",
+      "non_goals": [
+        "Per-subcommand timing"
+      ],
+      "summary": "CliRunner.invoke measures how long the command took and exposes it as Result.elapsed_seconds, a float, so tests can assert performance budgets without wrapping invoke themselves.",
+      "target_files": [
+        "src/click/testing.py"
+      ],
+      "target_symbols": [
+        "click.testing.CliRunner.invoke",
+        "click.testing.Result.__init__"
+      ],
+      "task_id": "click-07-result-elapsed-time",
+      "title": "Record elapsed time on CliRunner results"
+    },
+    {
+      "acceptance_criteria": [
+        "Choice(['json', 'yaml'], value_aliases={'yml': 'yaml'}) converts 'yml' to 'yaml'.",
+        "Aliases respect case_sensitive=False.",
+        "An alias that maps to a value not in choices raises ValueError(\"alias 'x' maps to unknown choice 'y'\") at construction.",
+        "The invalid-choice error message lists only canonical choices."
+      ],
+      "axis": "parameter-validation",
+      "difficulty": "medium",
+      "non_goals": [
+        "Shell completion of aliases"
+      ],
+      "summary": "Choice accepts an aliases mapping from alternative spellings to canonical choices. The command always receives the canonical value, and help output lists only the canonical choices.",
+      "target_files": [
+        "src/click/types.py"
+      ],
+      "target_symbols": [
+        "click.types.Choice.__init__",
+        "click.types.Choice.convert"
+      ],
+      "task_id": "click-02-choice-value-aliases",
+      "title": "Support value aliases in Choice"
+    },
+    {
+      "acceptance_criteria": [
+        "confirm('Go?', yes_answers=['ja'], no_answers=['nein']) returns True for input 'ja'.",
+        "The prompt is rendered as 'Go? [ja/nein]: '.",
+        "Matching is case-insensitive.",
+        "Overlapping answer lists raise ValueError('yes_answers and no_answers overlap')."
+      ],
+      "axis": "formatting-termui",
+      "difficulty": "easy",
+      "non_goals": [
+        "Translating other prompts"
+      ],
+      "summary": "click.confirm accepts yes_answers and no_answers so prompts can accept localized or domain specific replies such as 'ja' or 'nein'. The prompt suffix shows the first answer of each list.",
+      "target_files": [
+        "src/click/termui.py"
+      ],
+      "target_symbols": [
+        "click.termui.confirm"
+      ],
+      "task_id": "click-05-confirm-custom-answers",
+      "title": "Custom accepted answers for confirm prompts"
+    }
+  ],
+  "rejected": [
+    {
+      "blueprint": {
+        "acceptance_criteria": [
+          "Empty input no longer crashes.",
+          "A default is used.",
+          "Exit code is 0."
+        ],
+        "axis": "formatting-termui",
+        "difficulty": "easy",
+        "non_goals": [
+          "Other prompts"
+        ],
+        "summary": "Resolve the bug where an empty prompt reply crashes the command.",
+        "target_files": [
+          "src/click/termui.py"
+        ],
+        "target_symbols": [
+          "click.termui.prompt"
+        ],
+        "task_id": "click-08-fix-prompt-crash",
+        "title": "Fix crash when prompt input is empty"
+      },
+      "guard": "scope",
+      "reason": "bug-fix framing is out of scope (found 'Fix')"
+    },
+    {
+      "blueprint": {
+        "acceptance_criteria": [
+          "invoke(cli, context_settings={'max_content_width': 40}) wraps help at 40.",
+          "Unknown keys raise TypeError.",
+          "Default is None."
+        ],
+        "axis": "testing-completion",
+        "difficulty": "easy",
+        "non_goals": [
+          "Changing Context"
+        ],
+        "summary": "CliRunner.invoke accepts context_settings that are forwarded to the Context of the invoked command.",
+        "target_files": [
+          "src/click/testing.py"
+        ],
+        "target_symbols": [
+          "click.testing.CliRunner.invoke"
+        ],
+        "task_id": "click-09-runner-context-settings",
+        "title": "Pass context settings through CliRunner.invoke"
+      },
+      "guard": "novelty",
+      "reason": "name(s) already exist at base_commit: ['context_settings']"
+    }
+  ]
+}
