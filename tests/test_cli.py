@@ -228,6 +228,29 @@ def test_mutate_rejects_bad_task_dir(capsys, tmp_path) -> None:
     assert code == 2 and "ConfigError" in err
 
 
+def test_mutate_happy_path_and_missing_dir(capsys, monkeypatch, sample_task_dir,
+                                           tmp_path) -> None:
+    from types import SimpleNamespace
+
+    code, _, err = _run(capsys, "mutate", "--task", str(tmp_path / "click-99-missing"))
+    assert code == 1 and "task package not found" in err
+
+    outcomes = [
+        ValidationOutcome(task_id=sample_task_dir.name, mode="mutant", reward=0.5,
+                          passed_feature=3, total_feature=7, passed_regression=10,
+                          total_regression=10, duration_sec=1.0, log_path="m1",
+                          mutant_id="m01", accepted=True, status="ok"),
+        ValidationOutcome(task_id=sample_task_dir.name, mode="mutant", reward=1.0,
+                          passed_feature=7, total_feature=7, passed_regression=10,
+                          total_regression=10, duration_sec=1.0, log_path="m2",
+                          mutant_id="m02", accepted=False, status="ok"),
+    ]
+    fake_tester = SimpleNamespace(run_mutations=lambda d, r, max_mutants=3: outcomes)
+    monkeypatch.setattr(pipeline, "_dep", lambda name: fake_tester)
+    code, out, _ = _run(capsys, "mutate", "--task", str(sample_task_dir), "--max-mutants", "2")
+    assert code == 0 and out["killed"] == 1 and out["total"] == 2
+
+
 def test_report_lists_runs(capsys) -> None:
     sink = pipeline.EventSink("run_20261129_010101",
                               pipeline.events_path("run_20261129_010101"))
