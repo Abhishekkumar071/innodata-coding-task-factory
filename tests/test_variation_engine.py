@@ -547,3 +547,28 @@ def test_ideation_works_through_groq_to_gemini_fallback(snapshot):
     accepted, rejected = propose_blueprints(snapshot, list(ALL_AXES), 5, llm)
     assert len(accepted) == 7 and rejected == []
     assert calls == ["groq", "groq", "gemini"]
+
+
+# ----------------------------------------------------------------- diversity report (2 Dec)
+def test_diversity_report_on_the_handoff_fixture_is_ok():
+    from task_factory.variation_engine import diversity_report
+
+    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    accepted = [FeatureBlueprint.model_validate(b) for b in data["accepted"]]
+    report = diversity_report(accepted)
+    assert report["ok"] is True and len(report["pairs"]) == 21  # 7 choose 2
+    assert report["max_jaccard"] < report["threshold"]
+    assert set(report["axis_counts"]) == set(ALL_AXES)
+    json.dumps(report)  # JSON-serialisable for validation_evidence/diversity.json
+
+
+def test_diversity_report_flags_overlapping_pairs(snapshot):
+    from task_factory.variation_engine import diversity_report
+
+    accepted, _, _ = run(snapshot, [seven()])
+    clone = accepted[0].model_copy(update={"task_id": "click-99-clone"})
+    report = diversity_report([accepted[0], clone, accepted[1]])
+    flagged = [p for p in report["pairs"] if not p["below_threshold"]]
+    assert report["ok"] is False and len(flagged) == 1
+    assert flagged[0]["target_symbols_jaccard"] == 1.0
+    assert flagged[0]["same_axis_and_primary_symbol"] is True

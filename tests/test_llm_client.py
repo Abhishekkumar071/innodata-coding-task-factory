@@ -950,3 +950,70 @@ def test_real_project_settings_select_groq_primary(monkeypatch):
     # fields yet (their proposed default is LLM_FALLBACK_ENABLED=false).
     assert client.fallback_provider is None
     assert GROQ_KEY not in repr(client)
+
+
+# ----------------------------------------------------------------- HTTP 413 token budget
+GROQ_413_BODY = {"error": {
+    "message": "Request too large for model `llama-3.3-70b-versatile` in organization `org_x` "
+               "service tier `on_demand` on tokens per minute (TPM): Limit 12000, Requested "
+               "13744, please reduce your message size and try again.",
+    "type": "tokens", "code": "rate_limit_exceeded"}}
+
+
+def test_groq_413_token_limit_falls_back_immediately():
+    """Regression: Groq TPM 413 was 'invalid_request' and never reached the fallback."""
+    httpx = pytest.importorskip("httpx")
+    hits = []
+
+    def handler(request):
+        hits.append(request)
+        return httpx.Response(413, json=GROQ_413_BODY)
+
+    groq = llm_client.GroqProvider("m", GROQ_KEY, http_client=groq_http(handler))
+    gemini = ScriptedTransport(OK)
+    sleeps: list[float] = []
+    client = LLMClient(provider="groq", model="m", max_retries=3, transport_factory=lambda: groq,
+                       fallback_provider="gemini", fallback_model="g",
+                       fallback_transport_factory=lambda: gemini, sleep=sleeps.append)
+    assert call(client).name == "ok"
+    assert len(hits) == 1 and sleeps == []  # not retried on Groq: it cannot succeed there
+    assert len(gemini.calls) == 1
+
+
+def test_token_limit_classification_uses_provider_error_fields():
+    httpx = pytest.importorskip("httpx")
+    provider = llm_client.GroqProvider(
+        "m", GROQ_KEY, http_client=groq_http(lambda r: httpx.Response(413, json=GROQ_413_BODY)))
+    with pytest.raises(llm_client.ProviderError) as info:
+        provider(system="s", user="u", json_schema={}, temperature=0.0, timeout_sec=5)
+    err = info.value
+    assert (err.error_code, err.error_type) == ("rate_limit_exceeded", "tokens")
+    assert llm_client.classify_error(err) == "token_limit"
+    assert not llm_client.is_retryable_error(err)
+
+
+@pytest.mark.parametrize("exc,category", [
+    (HttpError(413, "Payload Too Large"), "invalid_request"),        # genuinely invalid
+    (HttpError(413, "Request too large: tokens per minute (TPM)"), "token_limit"),
+    (HttpError(413, "context length exceeded"), "token_limit"),
+    (HttpError(429, "too many tokens"), "rate_limit"),               # 429 stays rate_limit
+    (HttpError(400, "too many tokens"), "invalid_request"),          # only 413 is reinterpreted
+])
+def test_413_is_token_limit_only_with_token_signals(exc, category):
+    assert llm_client.classify_error(exc) == category
+
+
+def test_plain_413_does_not_fall_back():
+    client, rec, _, _ = chain([HttpError(413, "Payload Too Large")], [OK])
+    with pytest.raises(LLMError, match="HTTP 413, not retried"):
+        call(client)
+    assert rec.order == ["groq"]
+
+
+def test_token_limit_without_fallback_is_a_clear_error():
+    client, rec, _, _ = chain([HttpError(413, "tokens per minute exceeded")], None,
+                              max_retries=3)
+    with pytest.raises(LLMError, match="token_limit") as info:
+        call(client)
+    assert not isinstance(info.value, LLMResponseInvalid)
+    assert rec.order == ["groq"]  # one call, no pointless retries

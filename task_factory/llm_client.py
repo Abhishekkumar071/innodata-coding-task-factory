@@ -28,9 +28,10 @@ Failure handling per provider attempt:
 Failure                                          Retry same provider     Then fallback?
 ==============================================  ======================  =====================
 HTTP 429, 408, 5xx, timeout, connection error    yes (bounded)           yes
+HTTP 413 token budget (e.g. Groq TPM)            no (cannot succeed)     yes, immediately
 invalid / empty / malformed JSON output          yes, with feedback      yes
 HTTP 401 / 403 (auth), 404 (unknown model)       no -> ``ConfigError``   no
-HTTP 400 / 422 / other 4xx (invalid request)     no -> ``LLMError``      no
+HTTP 400 / 422 / other 4xx incl. plain 413      no -> ``LLMError``      no
 missing key / unsupported provider               no -> ``ConfigError``   no
 ==============================================  ======================  =====================
 
@@ -95,7 +96,13 @@ GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 # Failure categories (see the module docstring table).
 TRANSIENT_CATEGORIES = frozenset({"rate_limit", "server_error", "timeout", "network", "unknown"})
+# The request itself exceeds this provider's token budget (e.g. Groq HTTP 413 "Request too large
+# ... tokens per minute"): retrying the same provider cannot succeed, the fallback may.
+TOKEN_LIMIT = "token_limit"
+FALLBACK_ONLY_CATEGORIES = frozenset({TOKEN_LIMIT})
 INVALID_OUTPUT = "invalid_output"
+_TOKEN_LIMIT_MARKERS = ("token", "tpm", "rate_limit", "rate limit", "context length",
+                        "context window")
 _CONFIG_CATEGORIES = frozenset({"auth", "not_found"})
 
 
@@ -113,12 +120,19 @@ class Transport(Protocol):
 
 
 class ProviderError(Exception):
-    """An HTTP-level failure reported by a provider adapter (``code`` = HTTP status)."""
+    """An HTTP-level failure reported by a provider adapter (``code`` = HTTP status).
 
-    def __init__(self, provider: str, message: str, *, status: int | None = None) -> None:
+    ``error_code``/``error_type`` carry the provider's machine-readable error fields (e.g.
+    Groq's ``"rate_limit_exceeded"`` / ``"tokens"``) so classification does not rely on prose.
+    """
+
+    def __init__(self, provider: str, message: str, *, status: int | None = None,
+                 error_code: str = "", error_type: str = "") -> None:
         super().__init__(f"{provider}: {message}")
         self.provider = provider
         self.code = status
+        self.error_code = error_code
+        self.error_type = error_type
 
 
 class _ProviderExhausted(Exception):
@@ -334,6 +348,10 @@ class LLMClient:
             except Exception as exc:  # noqa: BLE001
                 category = classify_error(exc)
                 problem = self._redact(f"{type(exc).__name__}: {exc}")
+                if category in FALLBACK_ONLY_CATEGORIES:
+                    logger.warning("%s request failed: %s purpose=%s (not retried on this "
+                                   "provider)", slot.label, category, purpose)
+                    raise _ProviderExhausted(slot.provider, category, problem, attempt) from None
                 if category not in TRANSIENT_CATEGORIES:
                     raise self._permanent_error(slot, category, exc, problem, purpose) from None
                 logger.warning("%s request failed: %s purpose=%s attempt=%d/%d", slot.label,
@@ -503,11 +521,28 @@ def category_for_status(status: int) -> str:
     return "invalid_request"
 
 
+def is_token_limit_error(exc: BaseException) -> bool:
+    """HTTP 413 caused by the provider's token budget, not by a malformed request.
+
+    Groq answers an over-budget request with ``413`` and ``{"error": {"code":
+    "rate_limit_exceeded", "type": "tokens", "message": "Request too large ... tokens per minute
+    (TPM) ..."}}``. A bare ``413 Payload Too Large`` without such signals stays
+    ``invalid_request``.
+    """
+    if http_status(exc) != 413:
+        return False
+    fields = " ".join(str(getattr(exc, name, "") or "") for name in ("error_code", "error_type"))
+    text = f"{fields} {exc}".lower()
+    return any(marker in text for marker in _TOKEN_LIMIT_MARKERS)
+
+
 def classify_error(exc: BaseException) -> str:
-    """Failure category: rate_limit | server_error | timeout | network | unknown (transient)
-    or auth | not_found | invalid_request (permanent)."""
+    """Failure category: rate_limit | server_error | timeout | network | unknown (transient),
+    token_limit (fallback only) or auth | not_found | invalid_request (permanent)."""
     status = http_status(exc)
     if status is not None:
+        if is_token_limit_error(exc):
+            return TOKEN_LIMIT
         return category_for_status(status)
     name = type(exc).__name__.lower()
     if isinstance(exc, TimeoutError) or "timeout" in name:
@@ -594,8 +629,9 @@ class GroqProvider:
         )
         status = int(response.status_code)
         if status >= 400:
+            code, kind = _error_fields(response)
             raise ProviderError("groq", f"HTTP {status}: {_error_message(response)}",
-                                status=status)
+                                status=status, error_code=code, error_type=kind)
         try:
             content = response.json()["choices"][0]["message"].get("content")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
@@ -644,6 +680,17 @@ def _error_message(response: Any) -> str:
     except (ValueError, AttributeError, TypeError):
         message = getattr(response, "text", "") or ""
     return " ".join(str(message).split())[:300]
+
+
+def _error_fields(response: Any) -> tuple[str, str]:
+    """``(error.code, error.type)`` from an OpenAI-style JSON error body, else empty strings."""
+    try:
+        error = response.json().get("error", {})
+    except (ValueError, AttributeError, TypeError):
+        return "", ""
+    if not isinstance(error, dict):
+        return "", ""
+    return str(error.get("code") or ""), str(error.get("type") or "")
 
 
 def _build_transport(provider: str, model: str, api_key: str) -> Transport:

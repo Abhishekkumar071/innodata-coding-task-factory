@@ -1,24 +1,29 @@
-"""Task synthesis: instruction.md + whole-file edits + feature tests, with Stage 1 self-repair.
+"""Task synthesis: instruction.md + search/replace edits + feature tests, with Stage 1 repair.
 
 Owner: Alok Tiwari. Contract: ``docs/IMPLEMENTATION.md`` §4.4, ``docs/architecture.md`` §4, §5,
 §11 (T3 leak, T4 spec-test consistency, T5 patch scope, T6 anti-weakening), ADR-04.
 
 :func:`synthesize_task` loops up to ``1 + MAX_REPAIR_ATTEMPTS`` generations:
 
-1. ask the LLM (``prompts/synthesize_v1.md``) for ``instruction_md``, the COMPLETE new content
-   of each edited ``src/click`` file (grounded on the exact base files), and one feature test
-   module;
-2. host-side guards - parsing only, generated code is never imported or executed here: file
-   scope, test structure, network/sleep ban, patch deny-list, instruction sections and leak
-   tokens, spec-test consistency, anti-weakening;
+1. ask the LLM (``prompts/synthesize_v2.md``) for ``instruction_md``, small search/replace
+   ``edits`` on the exact base files, and one feature test module. The edits are applied here
+   to rebuild COMPLETE files, so :class:`CandidateFiles` (full contents) is unchanged and the
+   sandbox still derives ``solution.patch`` with ``git diff`` (ADR-04). Whole-file output was
+   dropped because it truncated large modules (``src/click/core.py``) into SyntaxErrors;
+2. blocking host-side guards - parsing only, generated code is never imported or executed
+   here: edit application (unique exact match), truncation, file scope, syntax, patch
+   deny-list and size, test structure, network/sleep ban, anti-weakening;
 3. Stage 1 in the sandbox via ``sandbox_precheck.verify_in_worktree`` (Mrityunjay): fast mode
-   first, then the full suite for the accepted candidate;
-4. package gate: ``harbor_writer.write_task_package`` (Abhishek) into a throwaway directory, so
-   exactly the packaging leak/scope rules apply before the task is returned.
+   first, then the full suite. Failures are fed back with the failing test names and their
+   tracebacks parsed from the sandbox's ``pytest.log``;
+4. instruction finalisation: section/leak/spec-test issues concern ``instruction.md`` only, so
+   they do not discard a working implementation. After Stage 1 passes, the instruction alone is
+   revised (``prompts/revise_instruction_v1.md``, up to ``MAX_INSTRUCTION_REVISIONS`` times);
+   the task is accepted only once there are no issues left AND the package gate
+   (``harbor_writer.write_task_package`` dry run, Abhishek) passes.
 
-Any failure is fed back to the next generation. ``solution_patch`` and ``fail_to_pass`` always
-come from the sandbox's :class:`PrecheckResult`, never from the LLM. When generations are
-exhausted, :class:`PrecheckFailed` is raised (task-level: the pipeline rejects the task).
+``solution_patch`` and ``fail_to_pass`` always come from the sandbox's :class:`PrecheckResult`,
+never from the LLM. When generations are exhausted, :class:`PrecheckFailed` is raised.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ import json
 import logging
 import re
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,12 +61,20 @@ from task_factory.variation_engine import feature_test_filename
 
 logger = logging.getLogger("task_factory.synthesizer")
 
-PROMPT_NAME = "synthesize_v1"
+PROMPT_NAME = "synthesize_v2"
+REVISE_PROMPT_NAME = "revise_instruction_v1"
 PURPOSE = "synthesize"
+REVISE_PURPOSE = "revise_instruction"
 MAX_SOURCE_FILES = 3
+MAX_EDITS = 20
+MAX_INSTRUCTION_REVISIONS = 2
 MIN_TESTS, MAX_TESTS = harbor_writer.F2P_MIN, harbor_writer.F2P_MAX
-MAX_FEEDBACK_CHARS = 6000
+MAX_FEEDBACK_CHARS = 8000
 MAX_PREVIOUS_DIFF_CHARS = 12000
+MAX_FAILURE_DETAIL_CHARS = 1500
+MAX_FAILURE_DETAILS_TOTAL = 5000
+TRUNCATION_MIN_RATIO = 0.6  # a new file smaller than 60% of the original looks truncated
+TRUNCATION_MIN_SIZE = 2000  # only judge files big enough for the ratio to be meaningful
 _MIN_LITERAL_LEN = 3
 _DATA_TAGS = ("repository_data", "previous_attempt")
 _TEST_DENY = tuple(
@@ -72,27 +85,57 @@ _TEST_DENY = tuple(
         ("conftest", r"conftest"), ("/logs", r"/logs"),
     )
 )
+_PYTEST_SECTION_RE = re.compile(r"^_{3,} (.+?) _{3,}$", re.MULTILINE)
+_PYTEST_END_RE = re.compile(r"^={3,} .*(short test summary info|passed|failed|error)",
+                            re.MULTILINE)
+_WORD_RE = re.compile(r"[A-Za-z0-9]+")
 
 Emit = Callable[[str, str], None]
 
 
-class FileEdit(BaseModel):
+class SourceEdit(BaseModel):
+    """One search/replace edit (``search`` must match exactly one location)."""
+
     path: str
-    content: str
+    search: str
+    replace: str
 
 
 class SynthesisResponse(BaseModel):
     """Structured output of one synthesis generation (internal)."""
 
     instruction_md: str
-    source_files: list[FileEdit] = Field(min_length=1)
+    edits: list[SourceEdit] = Field(min_length=1)
     feature_test_code: str
+
+
+class InstructionRevision(BaseModel):
+    """Structured output of an instruction-only revision (internal)."""
+
+    instruction_md: str
 
 
 @dataclass(frozen=True)
 class FeatureTestStrength:
     tests: int
     asserts: int
+
+
+@dataclass
+class _Context:
+    """Per-task constants shared by the generation loop."""
+
+    blueprint: FeatureBlueprint
+    snapshot: RepoSnapshot
+    baseline: BaselineResult
+    llm: LLMClient
+    emit: Emit
+    test_filename: str
+    originals: dict[str, str]
+    base_names: set[str]
+    importable: set[str]
+    click_source: str
+    blueprint_text: str
 
 
 # ---------------------------------------------------------------------- public API
@@ -105,19 +148,21 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
     :class:`ScopeViolation` for a blueprint whose target files are not in the snapshot, and
     propagates run-level errors (``LLMError`` from the provider, ``SandboxError``).
     """
-    task_id = blueprint.task_id
-    test_filename = feature_test_filename(task_id)
-    max_generations = 1 + int(get_settings().max_repair_attempts)
     originals = load_originals(snapshot, blueprint)
-    base_names = defined_names(originals.values())
-    importable = _importable_names(snapshot)
+    ctx = _Context(
+        blueprint=blueprint, snapshot=snapshot, baseline=baseline, llm=llm, emit=emit,
+        test_filename=feature_test_filename(blueprint.task_id), originals=originals,
+        base_names=defined_names(originals.values()), importable=_importable_names(snapshot),
+        click_source=_click_source_text(snapshot),
+        blueprint_text=_neutralize(json.dumps(blueprint.model_dump(mode="json"), indent=2)),
+    )
+    max_generations = 1 + int(get_settings().max_repair_attempts)
     system, user_template = load_prompt(PROMPT_NAME)
-    blueprint_text = _neutralize(json.dumps(blueprint.model_dump(mode="json"), indent=2))
     sources_text = _render_sources(originals)
 
     attempts: list[PrecheckResult] = []
     feedback = ""
-    previous: SynthesisResponse | None = None
+    previous: tuple[SynthesisResponse, dict[str, str]] | None = None
     floor: FeatureTestStrength | None = None
     f2p_floor = 0
     stage1_no = 0
@@ -126,8 +171,8 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
     for generation in range(1, max_generations + 1):
         emit("info", f"generation {generation}/{max_generations}")
         user = render_template(user_template, {
-            "blueprint": blueprint_text,
-            "feature_test_filename": test_filename,
+            "blueprint": ctx.blueprint_text,
+            "feature_test_filename": ctx.test_filename,
             "source_files": sources_text,
             "feedback": _feedback_block(previous, originals, feedback),
         })
@@ -136,65 +181,63 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
                                          purpose=PURPOSE)
         except LLMResponseInvalid as exc:
             problems = [f"the reply was not valid JSON for the schema: {exc}"]
-            feedback = _join(problems)
+            feedback, previous = _join(problems), None
             emit("warn", "LLM reply invalid; regenerating")
             continue
 
-        candidate, problems = check_candidate(response, snapshot, originals, test_filename,
-                                              base_names, importable, floor)
+        candidate, problems, new_names = check_candidate(
+            response, snapshot, originals, ctx.test_filename, ctx.base_names, ctx.importable,
+            floor)
         if candidate is None:
             emit("warn", f"host guards rejected generation {generation}: {problems[0][:200]}")
-            feedback, previous = _join(problems), response
+            files = apply_edits(response.edits, snapshot, originals)[0]
+            feedback, previous = _join(problems), (response, files)
             continue
+        files = candidate.source_files
+        # Instruction-only issues are reported to the model but never discard working code.
+        early_issues = instruction_issues(response.instruction_md, candidate.feature_test_code,
+                                          new_names, ctx.click_source)
 
-        strength = measure_strength(response.feature_test_code)
+        strength = measure_strength(candidate.feature_test_code)
         result: PrecheckResult | None = None
         for full_suite in (False, True):
             stage1_no += 1
             emit("info", f"Stage 1 attempt {stage1_no} ({'full' if full_suite else 'fast'})")
-            result = run_stage1(task_id, stage1_no, candidate, baseline, full_suite=full_suite)
+            result = run_stage1(blueprint.task_id, stage1_no, candidate, baseline,
+                                full_suite=full_suite)
             attempts.append(result)
             if not stage1_passed(result):
                 break
         assert result is not None
-        floor = strength if floor is None else FeatureTestStrength(max(floor.tests, strength.tests),
-                                                            max(floor.asserts, strength.asserts))
+        floor = strength if floor is None else FeatureTestStrength(
+            max(floor.tests, strength.tests), max(floor.asserts, strength.asserts))
         if result.fail_to_pass and len(result.fail_to_pass) < f2p_floor:
             problems = [f"weakened tests: {len(result.fail_to_pass)} collected feature tests "
                         f"< {f2p_floor} in an earlier attempt; restore the removed tests"]
-            feedback, previous = _join(problems), response
+            feedback, previous = _join(problems + early_issues), (response, files)
             emit("warn", problems[0])
             continue
         f2p_floor = max(f2p_floor, len(result.fail_to_pass))
         if not stage1_passed(result):
-            problems = [result.error_summary or "Stage 1 failed without an error summary"]
-            feedback, previous = _join(problems), response
+            problems = [stage1_feedback(result)]
+            feedback, previous = _join(problems + early_issues), (response, files)
             emit("warn", f"Stage 1 failed on attempt {result.attempt}; repairing")
             continue
 
-        task = SynthesizedTask(
-            blueprint=blueprint,
-            instruction_md=harbor_writer.normalize_lf(response.instruction_md).strip() + "\n",
-            solution_patch=result.solution_patch,
-            feature_test_filename=test_filename,
-            feature_test_code=candidate.feature_test_code,
-            fail_to_pass=sorted(result.fail_to_pass),
-            pass_to_pass=sorted(set(baseline.pass_to_pass)),
-            repair_attempts=generation - 1,
-            attempts=list(attempts),
-        )
-        problems = package_gate(task, snapshot.base_commit)
-        if problems:
-            feedback, previous = _join(problems), response
-            emit("warn", f"package guards rejected generation {generation}: {problems[0][:200]}")
-            continue
-        emit("info", f"Stage 1 passed after {generation} generation(s) "
-                     f"({len(task.fail_to_pass)} feature tests)")
-        return task
+        task, problems = _finalize(ctx, response.instruction_md, candidate, result, attempts,
+                                   new_names, repair_attempts=generation - 1)
+        if task is not None:
+            emit("info", f"Stage 1 passed after {generation} generation(s) "
+                         f"({len(task.fail_to_pass)} feature tests)")
+            return task
+        feedback, previous = _join(problems), (response, files)
+        emit("warn", f"instruction/package guards still failing after revisions: "
+                     f"{problems[0][:200]}")
 
     emit("error", f"giving up after {max_generations} generation(s)")
-    raise PrecheckFailed(f"{task_id}: no candidate passed Stage 1 and the package guards after "
-                         f"{max_generations} generation(s)", issues=[p[:1500] for p in problems])
+    raise PrecheckFailed(f"{blueprint.task_id}: no candidate passed Stage 1 and the package "
+                         f"guards after {max_generations} generation(s)",
+                         issues=[p[:1500] for p in problems])
 
 
 def run_stage1(task_id: str, attempt: int, candidate: CandidateFiles, baseline: BaselineResult,
@@ -218,6 +261,67 @@ def package_gate(task: SynthesizedTask, base_commit: str) -> list[str]:
     return []
 
 
+# ---------------------------------------------------------------------- instruction finalisation
+def instruction_issues(instruction: str, test_code: str, new_names: set[str],
+                       click_source: str = "") -> list[str]:
+    """Everything wrong with ``instruction.md`` alone (sections, leaks, spec-test gaps)."""
+    instruction = harbor_writer.normalize_lf(instruction)
+    return (instruction_problems(instruction, test_code)
+            + spec_test_problems(instruction, test_code, new_names, click_source))
+
+
+def _finalize(ctx: _Context, instruction: str, candidate: CandidateFiles,
+              result: PrecheckResult, attempts: list[PrecheckResult], new_names: set[str], *,
+              repair_attempts: int) -> tuple[SynthesizedTask | None, list[str]]:
+    """Revise the instruction (code and tests stay as proven) until all guards pass."""
+    instruction = harbor_writer.normalize_lf(instruction).strip() + "\n"
+    issues: list[str] = []
+    for revision in range(MAX_INSTRUCTION_REVISIONS + 1):
+        issues = instruction_issues(instruction, candidate.feature_test_code, new_names,
+                                    ctx.click_source)
+        if not issues:
+            task = SynthesizedTask(
+                blueprint=ctx.blueprint,
+                instruction_md=instruction,
+                solution_patch=result.solution_patch,
+                feature_test_filename=ctx.test_filename,
+                feature_test_code=candidate.feature_test_code,
+                fail_to_pass=sorted(result.fail_to_pass),
+                pass_to_pass=sorted(set(ctx.baseline.pass_to_pass)),
+                repair_attempts=repair_attempts,
+                attempts=list(attempts),
+            )
+            issues = package_gate(task, ctx.snapshot.base_commit)
+            if not issues:
+                return task, []
+        if revision == MAX_INSTRUCTION_REVISIONS:
+            break
+        ctx.emit("info", f"revising instruction only ({len(issues)} issue(s)): "
+                         f"{issues[0][:160]}")
+        instruction = _revise_instruction(ctx, instruction, issues, candidate.feature_test_code,
+                                          result.solution_patch)
+    return None, issues
+
+
+def _revise_instruction(ctx: _Context, instruction: str, issues: list[str], test_code: str,
+                        solution_patch: str) -> str:
+    system, user_template = load_prompt(REVISE_PROMPT_NAME)
+    user = render_template(user_template, {
+        "blueprint": ctx.blueprint_text,
+        "instruction": _neutralize(instruction),
+        "issues": _neutralize(_join(issues)[:MAX_FEEDBACK_CHARS]),
+        "feature_test_code": _neutralize(test_code),
+        "solution_diff": _neutralize(solution_patch[:MAX_PREVIOUS_DIFF_CHARS]),
+    })
+    try:
+        revised = ctx.llm.complete_json(system=system, user=user, schema=InstructionRevision,
+                                        purpose=REVISE_PURPOSE)
+    except LLMResponseInvalid:
+        ctx.emit("warn", "instruction revision reply invalid; keeping the previous instruction")
+        return instruction
+    return harbor_writer.normalize_lf(revised.instruction_md).strip() + "\n"
+
+
 # ---------------------------------------------------------------------- inputs
 def load_originals(snapshot: RepoSnapshot, blueprint: FeatureBlueprint) -> dict[str, str]:
     """Exact base content of the blueprint's target files (LF-normalised)."""
@@ -237,37 +341,134 @@ def load_originals(snapshot: RepoSnapshot, blueprint: FeatureBlueprint) -> dict[
 def _importable_names(snapshot: RepoSnapshot) -> set[str]:
     names = {"click", "pytest"}
     for sym in snapshot.symbols:
-        parts = sym.qualname.split(".")
-        names.update(parts)
+        names.update(sym.qualname.split("."))
     return names
+
+
+def _click_source_text(snapshot: RepoSnapshot) -> str:
+    """All ``src/click`` sources at base (to recognise strings click already prints)."""
+    parts = [_read_base(snapshot, rel) for rel in snapshot.source_files]
+    return "\n".join(p for p in parts if p)
+
+
+def _read_base(snapshot: RepoSnapshot, rel: str) -> str:
+    try:
+        return harbor_writer.normalize_lf(
+            (Path(snapshot.mirror_path) / rel).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+# ---------------------------------------------------------------------- search/replace edits
+def apply_edits(edits: Sequence[SourceEdit], snapshot: RepoSnapshot,
+                originals: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Apply edits in order to the base files; returns ``(full new files, problems)``.
+
+    Each ``search`` must match exactly one location of the file as changed by the previous
+    edits. An exact match is required; if none exists, a match that ignores trailing
+    whitespace on each line is accepted when it is unique.
+    """
+    files: dict[str, str] = {}
+    problems: list[str] = []
+    if len(edits) > MAX_EDITS:
+        problems.append(f"return at most {MAX_EDITS} edits, got {len(edits)}")
+    for number, edit in enumerate(edits[:MAX_EDITS], start=1):
+        path = edit.path.strip()
+        label = f"edit {number} ({path})"
+        if path not in snapshot.source_files:
+            problems.append(f"{label}: not an existing file under src/click/; only edit the files "
+                            "shown")
+            continue
+        if path not in files:
+            files[path] = originals.get(path) or _read_base(snapshot, path)
+        search = harbor_writer.normalize_lf(edit.search)
+        replace = harbor_writer.normalize_lf(edit.replace)
+        if not search.strip():
+            problems.append(f"{label}: empty search text")
+            continue
+        content = files[path]
+        count = content.count(search)
+        if count == 1:
+            files[path] = content.replace(search, replace, 1)
+            continue
+        if count > 1:
+            problems.append(f"{label}: search text matches {count} locations; include more "
+                            "surrounding lines so it matches exactly one")
+            continue
+        loose = _loose_replace(content, search, replace)
+        if isinstance(loose, str):
+            files[path] = loose
+        elif loose > 1:
+            problems.append(f"{label}: search text matches {loose} locations; include more "
+                            "surrounding lines so it matches exactly one")
+        else:
+            problems.append(f"{label}: search text not found. {_closest_hint(content, search)} "
+                            "Copy the search text exactly from the file shown (indentation "
+                            "included), without '...' abbreviations.")
+    return files, problems
+
+
+def _loose_replace(content: str, search: str, replace: str) -> str | int:
+    """Unique match ignoring trailing whitespace per line -> new content, else match count."""
+    lines = content.splitlines(keepends=True)
+    wanted = [line.rstrip() for line in search.strip("\n").split("\n")]
+    if not wanted:
+        return 0
+    stripped = [line.rstrip() for line in lines]
+    size = len(wanted)
+    hits = [i for i in range(len(lines) - size + 1) if stripped[i:i + size] == wanted]
+    if len(hits) != 1:
+        return len(hits)
+    start = hits[0]
+    block = "".join(lines[start:start + size])
+    new_block = replace.strip("\n") + ("\n" if block.endswith("\n") else "")
+    return "".join(lines[:start]) + new_block + "".join(lines[start + size:])
+
+
+def _closest_hint(content: str, search: str) -> str:
+    first = next((line.strip() for line in search.split("\n") if line.strip()), "")
+    if not first:
+        return ""
+    candidates = [line.strip() for line in content.split("\n") if line.strip()]
+    close = difflib.get_close_matches(first, candidates, n=1, cutoff=0.6)
+    hint = f"First search line {first[:100]!r}"
+    return f"{hint}; closest line in the file: {close[0][:100]!r}." if close else f"{hint}."
+
+
+def truncation_problems(path: str, original: str, new: str,
+                        edits: Sequence[SourceEdit]) -> list[str]:
+    """Flag a rebuilt file that lost most of its size or its original ending."""
+    problems: list[str] = []
+    if len(original) >= TRUNCATION_MIN_SIZE and len(new) < TRUNCATION_MIN_RATIO * len(original):
+        problems.append(f"{path}: the edited file is {len(new) * 100 // len(original)}% of the "
+                        "original size and looks truncated; only replace the lines you change")
+    tail = next((line.strip() for line in reversed(original.split("\n")) if line.strip()), "")
+    searched = any(tail and tail in e.search for e in edits if e.path.strip() == path)
+    if tail and not searched and tail not in new:
+        problems.append(f"{path}: the end of the original file ({tail[:80]!r}) is missing; the "
+                        "edit looks truncated")
+    return problems
 
 
 # ---------------------------------------------------------------------- host-side guards
 def check_candidate(response: SynthesisResponse, snapshot: RepoSnapshot,
                     originals: dict[str, str], test_filename: str, base_names: set[str],
-                    importable: set[str],
-                    floor: FeatureTestStrength | None) -> tuple[CandidateFiles | None, list[str]]:
-    """Validate one generation without executing it. Returns ``(candidate, problems)``."""
-    problems: list[str] = []
-    files: dict[str, str] = {}
-    for edit in response.source_files:
-        path = edit.path.strip()
-        if path in files:
-            problems.append(f"source file {path!r} returned twice")
-            continue
-        if path not in snapshot.source_files:
-            problems.append(f"source file {path!r} is not an existing file under src/click/; "
-                            "only edit the files shown")
-            continue
-        files[path] = harbor_writer.normalize_lf(edit.content)
+                    importable: set[str], floor: FeatureTestStrength | None,
+                    ) -> tuple[CandidateFiles | None, list[str], set[str]]:
+    """Blocking structural guards (never executes code).
+
+    Returns ``(candidate, problems, new_public_names)``; ``candidate`` is ``None`` when any
+    problem was found. Instruction-only issues are checked separately (``instruction_issues``).
+    """
+    files, problems = apply_edits(response.edits, snapshot, originals)
     if len(files) > MAX_SOURCE_FILES:
         problems.append(f"edit at most {MAX_SOURCE_FILES} source files, got {len(files)}")
-
     base_of = {p: originals.get(p) or _read_base(snapshot, p) for p in files}
     changed = {p: c for p, c in files.items() if c != base_of[p]}
-    if files and not changed:
-        problems.append("no source file differs from the base commit")
+    if files and not changed and not problems:
+        problems.append("the edits do not change any source file")
     for path, content in changed.items():
+        problems.extend(truncation_problems(path, base_of[path], content, response.edits))
         problems.extend(_syntax_problem(content, path))
     added, changed_lines = _added_lines(base_of, changed)
     if changed_lines > harbor_writer.MAX_PATCH_CHANGED_LINES:
@@ -283,24 +484,11 @@ def check_candidate(response: SynthesisResponse, snapshot: RepoSnapshot,
     if not test_problems:
         problems.extend(_test_problems(test_code, importable, floor))
 
-    instruction = harbor_writer.normalize_lf(response.instruction_md)
-    problems.extend(instruction_problems(instruction, test_code if not test_problems else ""))
-    if not test_problems:
-        new_names = defined_names(changed.values()) - base_names
-        problems.extend(spec_test_problems(instruction, test_code, new_names))
-
+    new_names = defined_names(changed.values()) - base_names
     if problems:
-        return None, problems
+        return None, problems, new_names
     return CandidateFiles(source_files=changed, feature_test_filename=test_filename,
-                          feature_test_code=test_code), []
-
-
-def _read_base(snapshot: RepoSnapshot, rel: str) -> str:
-    try:
-        return harbor_writer.normalize_lf(
-            (Path(snapshot.mirror_path) / rel).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return ""
+                          feature_test_code=test_code), [], new_names
 
 
 def _syntax_problem(code: str, label: str) -> list[str]:
@@ -363,7 +551,7 @@ def _test_problems(test_code: str, importable: set[str],
         problems.append(
             f"weakened tests: {strength.tests} tests / {strength.asserts} assertions, but an "
             f"earlier attempt had {floor.tests} / {floor.asserts}; never remove tests or "
-            "assertions - fix the implementation or the instruction instead")
+            "assertions - fix the implementation, or correct a wrong assertion instead")
     return problems
 
 
@@ -473,17 +661,53 @@ def _regex_fragments(pattern: str) -> list[str]:
     return [f.strip() for f in fragments if len(f.strip()) >= _MIN_LITERAL_LEN]
 
 
-def asserted_literals(test_code: str) -> tuple[list[str], list[str]]:
-    """(string literals inside ``assert``/``pytest.raises(match=)``, raised exception names)."""
-    tree = ast.parse(test_code)
-    literals: list[str] = []
-    exceptions: list[str] = []
+def _asserted_constants(node: ast.AST, out: list[ast.Constant]) -> None:
+    """String constants that an assertion compares against.
+
+    Arguments of calls inside an ``assert`` (``runner.invoke(cli, ["--port", "9090"])``) are
+    inputs, not expected values, so they are skipped.
+    """
+    if isinstance(node, ast.Call):
+        _asserted_constants(node.func, out)
+        return
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        out.append(node)
+        return
+    for child in ast.iter_child_nodes(node):
+        _asserted_constants(child, out)
+
+
+def _assert_literal_nodes(tree: ast.AST) -> list[ast.Constant]:
+    nodes: list[ast.Constant] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
-            for sub in ast.walk(node.test):
-                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                    literals.append(sub.value)
-        elif isinstance(node, ast.Call) and _is_raises(node):
+            _asserted_constants(node.test, nodes)
+    return nodes
+
+
+def _meaningful(literal: str) -> str | None:
+    stripped = literal.strip()
+    if len(stripped) >= _MIN_LITERAL_LEN and re.search(r"[A-Za-z0-9]", stripped):
+        return stripped
+    return None
+
+
+def _match_fragments(node: ast.Call) -> list[str]:
+    fragments: list[str] = []
+    for kw in node.keywords:
+        if kw.arg == "match" and isinstance(kw.value, ast.Constant) \
+                and isinstance(kw.value.value, str):
+            fragments.extend(_regex_fragments(kw.value.value))
+    return fragments
+
+
+def asserted_literals(test_code: str) -> tuple[list[str], list[str]]:
+    """(expected strings in ``assert``s + ``pytest.raises(match=)`` fragments, exception names)."""
+    tree = ast.parse(test_code)
+    literals = [str(n.value) for n in _assert_literal_nodes(tree)]
+    exceptions: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_raises(node):
             if node.args:
                 exc = node.args[0]
                 for item in (exc.elts if isinstance(exc, ast.Tuple) else [exc]):
@@ -491,40 +715,99 @@ def asserted_literals(test_code: str) -> tuple[list[str], list[str]]:
                         exceptions.append(item.id)
                     elif isinstance(item, ast.Attribute):
                         exceptions.append(item.attr)
-            for kw in node.keywords:
-                if kw.arg == "match" and isinstance(kw.value, ast.Constant) \
-                        and isinstance(kw.value.value, str):
-                    literals.extend(_regex_fragments(kw.value.value))
-    meaningful = []
-    for lit in literals:
-        stripped = lit.strip()
-        if len(stripped) >= _MIN_LITERAL_LEN and re.search(r"[A-Za-z0-9]", stripped):
-            meaningful.append(stripped)
+            literals.extend(_match_fragments(node))
+    meaningful = [m for m in (_meaningful(lit) for lit in literals) if m]
     return list(dict.fromkeys(meaningful)), list(dict.fromkeys(exceptions))
 
 
-def spec_test_problems(instruction: str, test_code: str, new_names: set[str]) -> list[str]:
-    """Architecture §11 T4: everything the tests assert must be stated in the instruction."""
+@dataclass
+class _TestInputs:
+    """String material the test itself supplies (inputs, fixtures, command output templates)."""
+
+    constants: list[str]
+    templates: list[re.Pattern[str]]
+    tokens: set[str]
+
+    def explains(self, literal: str) -> bool:
+        if any(literal in const for const in self.constants):
+            return True
+        if any(t.search(literal) for t in self.templates):
+            return True
+        words = [w.lower() for w in _WORD_RE.findall(literal)]
+        return bool(words) and all(w in self.tokens for w in words)
+
+
+def _test_inputs(tree: ast.AST) -> _TestInputs:
+    """Constants outside asserted positions plus f-string templates (e.g. ``f"port: {p}"``)."""
+    asserted = {id(n) for n in _assert_literal_nodes(tree)}
+    constants: list[str] = []
+    templates: list[re.Pattern[str]] = []
+    tokens: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            literal_parts = [v.value for v in node.values
+                             if isinstance(v, ast.Constant) and isinstance(v.value, str)]
+            if sum(len(p.strip()) for p in literal_parts) >= _MIN_LITERAL_LEN:
+                pattern = "".join(re.escape(v.value) if isinstance(v, ast.Constant) else r".+?"
+                                  for v in node.values)
+                templates.append(re.compile(pattern.strip()))
+        elif isinstance(node, ast.Constant) and id(node) not in asserted:
+            if isinstance(node.value, str):
+                constants.append(node.value)
+                tokens.update(w.lower() for w in _WORD_RE.findall(node.value))
+            elif isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                tokens.add(str(node.value).lower())
+    return _TestInputs(constants=constants, templates=templates, tokens=tokens)
+
+
+def spec_test_problems(instruction: str, test_code: str, new_names: set[str],
+                       click_source: str = "") -> list[str]:
+    """Architecture §11 T4: every REQUIREMENT the tests check must be stated in the instruction.
+
+    Strict (always required verbatim): ``pytest.raises`` exception names, ``match=`` message
+    fragments, and new public names/flags the tests use. Context-aware: a plain string asserted
+    by the tests is required only if it is not explained by the test itself (an input, fixture
+    value or the test's own command-output template) and is not text click already contains at
+    the base commit (e.g. ``Usage:``).
+    """
     problems: list[str] = []
     flat = " ".join(instruction.split())
-    literals, exceptions = asserted_literals(test_code)
-    for lit in literals:
-        lines = [" ".join(part.split()) for part in lit.split("\n") if part.strip()]
-        missing = [part for part in lines if part not in flat]
-        if missing:
-            problems.append(f"the tests assert {missing[0][:120]!r}, which the instruction does "
-                            "not state verbatim")
-    for exc in exceptions:
+    tree = ast.parse(test_code)
+    inputs = _test_inputs(tree)
+
+    def stated(text: str) -> bool:
+        parts = [" ".join(p.split()) for p in text.split("\n") if p.strip()]
+        return all(p in flat for p in parts)
+
+    def known_to_click(text: str) -> bool:
+        parts = [p.strip() for p in text.split("\n") if p.strip()]
+        return bool(click_source) and all(p in click_source for p in parts)
+
+    soft = [m for m in (_meaningful(str(n.value)) for n in _assert_literal_nodes(tree)) if m]
+    for literal in dict.fromkeys(soft):
+        if stated(literal) or inputs.explains(literal) or known_to_click(literal):
+            continue
+        problems.append(f"the tests assert the output {literal[:120]!r}, which the instruction "
+                        "does not state verbatim")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_raises(node):
+            for fragment in _match_fragments(node):
+                if not stated(fragment):
+                    problems.append(f"the tests require the error message {fragment[:120]!r} "
+                                    "(pytest.raises match), which the instruction does not "
+                                    "state verbatim")
+    for exc in asserted_literals(test_code)[1]:
         if not re.search(rf"\b{re.escape(exc)}\b", instruction):
             problems.append(f"the tests expect exception {exc!r}, which the instruction does not "
                             "name")
-    used = _test_identifiers(ast.parse(test_code))
+    used = _test_identifiers(tree)
     for name in sorted(new_names & used):
         pattern = re.escape(name) if name.startswith("--") else rf"\b{re.escape(name)}\b"
         if not re.search(pattern, instruction):
             problems.append(f"the tests use the new public name {name!r}, which the instruction "
                             "does not document")
-    return problems
+    return list(dict.fromkeys(problems))
 
 
 def _test_function_names(test_code: str) -> list[str]:
@@ -535,6 +818,86 @@ def _test_function_names(test_code: str) -> list[str]:
     return [n.name for n in tree.body
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
             and n.name.startswith("test_")]
+
+
+# ---------------------------------------------------------------------- Stage 1 feedback
+def stage1_feedback(result: PrecheckResult) -> str:
+    """Targeted repair feedback: which run failed, which tests, and their tracebacks."""
+    if not result.patch_applies or (result.oracle_summary is None
+                                     and result.base_summary is None):
+        return result.error_summary or "Stage 1 failed without an error summary"
+    log_dir = Path(result.log_dir) if result.log_dir else None
+    sections: list[str] = []
+    oracle = result.oracle_summary
+    if not result.oracle_passed:
+        failing = list(oracle.f2p_not_passed) if oracle else []
+        regressions = list(oracle.p2p_not_passed) if oracle else []
+        errors = f"; {'; '.join(oracle.errors)}" if oracle and oracle.errors else ""
+        lines = [f"ORACLE RUN FAILED (original code + your edits; expected reward 1.0, got "
+                 f"{oracle.reward if oracle else 'no result'}{errors})."]
+        if failing:
+            lines.append("Feature tests that FAIL with your implementation: "
+                         + ", ".join(_test_name(n) for n in failing)
+                         + ". Fix the implementation so they pass; if one of these tests "
+                           "asserts behaviour that contradicts the blueprint, correct that "
+                           "assertion (do not delete the test).")
+        if regressions:
+            lines.append("Existing click tests BROKEN by your edits (they must keep passing): "
+                         + ", ".join(regressions[:10]))
+        lines.append(_failure_details(log_dir / "oracle" / "pytest.log" if log_dir else None,
+                                      failing + regressions))
+        sections.append("\n".join(line for line in lines if line))
+    base = result.base_summary
+    if not result.base_feature_failed:
+        errors = f"; {'; '.join(base.errors)}" if base and base.errors else ""
+        lines = ["BASE RUN FAILED (original code without your edits: every feature test must "
+                 f"fail and every existing test must pass{errors})."]
+        if base:
+            not_failing = sorted(set(result.fail_to_pass) - set(base.f2p_not_passed))
+            if not_failing:
+                lines.append("These feature tests PASS on the original code, so they do not test "
+                             "the new feature; make each one depend on the new behaviour: "
+                             + ", ".join(_test_name(n) for n in not_failing))
+            if base.p2p_not_passed:
+                lines.append("Existing click tests fail on the original code while your test "
+                             "module is present (side effects at import time?): "
+                             + ", ".join(base.p2p_not_passed[:10]))
+        sections.append("\n".join(lines))
+    text = "\n\n".join(sections).strip()
+    return text or result.error_summary or "Stage 1 failed without an error summary"
+
+
+def _test_name(node_id: str) -> str:
+    return node_id.split("::", 1)[1] if "::" in node_id else node_id
+
+
+def _failure_details(log_path: Path | None, node_ids: list[str]) -> str:
+    """Per-test failure blocks from pytest's FAILURES section (read-only, host side)."""
+    if log_path is None or not node_ids or not log_path.is_file():
+        return ""
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    blocks: dict[str, str] = {}
+    headers = list(_PYTEST_SECTION_RE.finditer(text))
+    for i, match in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+        stop = _PYTEST_END_RE.search(text, match.end(), end)
+        blocks[match.group(1).strip()] = text[match.end():stop.start() if stop else end].strip()
+    details: list[str] = []
+    total = 0
+    for node_id in node_ids:
+        key = _test_name(node_id).replace("::", ".")
+        block = blocks.get(key)
+        if not block:
+            continue
+        block = block[-MAX_FAILURE_DETAIL_CHARS:]
+        if total + len(block) > MAX_FAILURE_DETAILS_TOTAL:
+            break
+        details.append(f"--- failure of {key} ---\n{block}")
+        total += len(block)
+    return "\n".join(details)
 
 
 # ---------------------------------------------------------------------- prompt rendering
@@ -552,24 +915,25 @@ def _render_sources(originals: dict[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
-def _feedback_block(previous: SynthesisResponse | None, originals: dict[str, str],
-                    feedback: str) -> str:
+def _feedback_block(previous: tuple[SynthesisResponse, dict[str, str]] | None,
+                    originals: dict[str, str], feedback: str) -> str:
     if previous is None and not feedback:
         return "(none - this is the first attempt)"
     parts = [f"Problems to fix:\n{_neutralize(feedback[:MAX_FEEDBACK_CHARS])}"]
     if previous is not None:
+        response, files = previous
         diff_lines: list[str] = []
-        for edit in previous.source_files:
-            base = originals.get(edit.path, "")
-            diff_lines += difflib.unified_diff(base.splitlines(), edit.content.splitlines(),
-                                               fromfile=f"base/{edit.path}",
-                                               tofile=f"previous/{edit.path}", lineterm="")
-        diff = "\n".join(diff_lines)[:MAX_PREVIOUS_DIFF_CHARS] or "(no changes)"
+        for path, content in files.items():
+            diff_lines += difflib.unified_diff(originals.get(path, "").splitlines(),
+                                               content.splitlines(), fromfile=f"base/{path}",
+                                               tofile=f"previous/{path}", lineterm="")
+        diff = "\n".join(diff_lines)[:MAX_PREVIOUS_DIFF_CHARS] or "(no change was applied)"
         parts.append(
             "<previous_attempt>\n"
-            f"instruction_md:\n{_neutralize(previous.instruction_md)}\n\n"
-            f"source change (for reference; return COMPLETE files again):\n{_neutralize(diff)}"
-            f"\n\nfeature_test_code:\n{_neutralize(previous.feature_test_code)}\n"
+            f"instruction_md:\n{_neutralize(response.instruction_md)}\n\n"
+            "source change made by your previous edits (for reference; return search/replace "
+            f"edits against the ORIGINAL files again):\n{_neutralize(diff)}"
+            f"\n\nfeature_test_code:\n{_neutralize(response.feature_test_code)}\n"
             "</previous_attempt>")
     return "\n\n".join(parts)
 
@@ -579,18 +943,23 @@ def _join(problems: list[str]) -> str:
 
 
 __all__ = [
-    "FileEdit",
-    "SynthesisResponse",
     "FeatureTestStrength",
+    "InstructionRevision",
+    "SourceEdit",
+    "SynthesisResponse",
+    "apply_edits",
     "asserted_literals",
     "check_candidate",
     "defined_names",
+    "instruction_issues",
     "instruction_problems",
     "load_originals",
+    "measure_strength",
     "package_gate",
     "run_stage1",
     "spec_test_problems",
+    "stage1_feedback",
     "stage1_passed",
     "synthesize_task",
-    "measure_strength",
+    "truncation_problems",
 ]

@@ -483,6 +483,35 @@ def _order_for_coverage(blueprints: list[FeatureBlueprint],
     return [blueprints[i] for i in first + rest]
 
 
+def diversity_report(blueprints: list[FeatureBlueprint]) -> dict:
+    """Pairwise diversity of accepted blueprints, for ``validation_evidence/diversity.json``.
+
+    Pure data (JSON-serialisable, deterministic order); persisting it belongs to the evidence
+    writer. ``ok`` is true when every pair is below ``DIVERSITY_JACCARD_MAX`` and no two
+    blueprints share both axis and primary target symbol.
+    """
+    pairs = []
+    for i, a in enumerate(blueprints):
+        for b in blueprints[i + 1:]:
+            score = round(_jaccard(a.target_symbols, b.target_symbols), 4)
+            same_primary = (a.axis == b.axis and bool(a.target_symbols) and bool(b.target_symbols)
+                            and a.target_symbols[0] == b.target_symbols[0])
+            pairs.append({"a": a.task_id, "b": b.task_id, "target_symbols_jaccard": score,
+                          "same_axis_and_primary_symbol": same_primary,
+                          "below_threshold": score < DIVERSITY_JACCARD_MAX and not same_primary})
+    axes: dict[str, int] = {}
+    for bp in blueprints:
+        axes[bp.axis] = axes.get(bp.axis, 0) + 1
+    return {
+        "threshold": DIVERSITY_JACCARD_MAX,
+        "tasks": [bp.task_id for bp in blueprints],
+        "axis_counts": dict(sorted(axes.items())),
+        "max_jaccard": max((p["target_symbols_jaccard"] for p in pairs), default=0.0),
+        "pairs": pairs,
+        "ok": all(p["below_threshold"] for p in pairs),
+    }
+
+
 def feature_test_filename(task_id: str) -> str:
     """``click-03-envvar-prefix-map`` -> ``tests/test_feature_envvar_prefix_map.py``."""
     slug = task_id.split("-", 2)[2] if task_id.count("-") >= 2 else task_id
@@ -493,6 +522,7 @@ __all__ = [
     "BlueprintProposal",
     "NameIndex",
     "ProposalBatch",
+    "diversity_report",
     "feature_test_filename",
     "normalize_name",
     "propose_blueprints",
