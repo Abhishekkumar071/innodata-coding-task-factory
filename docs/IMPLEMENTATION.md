@@ -13,7 +13,7 @@ Defines the tech stack, repository layout and ownership, environment setup, **fr
 | Language & packaging | Python `3.11+`, single `pyproject.toml`, `pip install -e ".[dev]"` | `task_factory` + `backend` in one project |
 | Harbor evaluation | `harbor==0.25.*` installed as an **isolated tool** (`pipx`, `uv tool`, or a dedicated venv) + Docker Engine/Desktop. **Harbor 0.25.0 needs Python ≥ 3.12** in that tool env (the factory itself stays on 3.11+). | Invoked as a CLI subprocess via `HARBOR_BIN` (ADR-12); exact version recorded in `environment.json` |
 | Stage 1 sandbox | Docker (`docker run --network none`), image built from the Harbor Dockerfile template | ADR-01 |
-| LLM client | **One** provider SDK behind `task_factory/llm_client.py` | **Decision D1 (provisional, 28 Nov):** `google-genai` with default model `gemini-2.5-flash` (env-configurable; final model name confirmed by Alok). Implement that one + a `FakeLLM` for tests. Do not add multiple SDKs. |
+| LLM client | One client, `task_factory/llm_client.py`: **Groq primary** via plain `httpx` REST + optional **Gemini fallback** via the `google-genai` SDK + `FakeLLM` for tests | **Decision D1 (final, 1 Dec):** primary `groq` / `llama-3.3-70b-versatile` (OpenAI-compatible Chat Completions over `httpx`); fallback `google-genai` / `gemini-2.5-flash`, **off by default** (`LLM_FALLBACK_ENABLED=false`) and used only after the primary fails recoverably. `google-genai` stays the single LLM SDK; do not add a Groq/OpenAI SDK. |
 | Git & analysis | `GitPython` (or `git` subprocess), stdlib `ast`, `difflib` | Worktrees, diffs, AST symbol map |
 | Backend | `fastapi`, `uvicorn`, `pydantic>=2`, `sqlalchemy>=2` (SQLite, WAL) | SSE via `StreamingResponse` (no extra lib) |
 | Frontend | React 18 + Vite + TypeScript + Tailwind + `react-diff-viewer-continued` | Talks only to the backend contract (Section 5) |
@@ -327,8 +327,11 @@ class RunResult(BaseModel):
 | `CLICK_RELEASE_TAG` | `8.5.1` | docs/evidence |
 | `PYTEST_PIN` | `9.0.2` (from click 8.5.1 `uv.lock`) | writer (Dockerfile) |
 | `UPSTREAM_CHANGES_PATH` | `artifacts/upstream/CHANGES.md` (fallback: a cached copy under `CACHE_DIR`) | analyzer (upstream guard) |
-| `LLM_PROVIDER` / `LLM_MODEL` | `google-genai` / `gemini-2.5-flash` (D1, provisional) | llm_client |
-| `LLM_API_KEY` | — (never logged) | llm_client |
+| `LLM_PROVIDER` / `LLM_MODEL` | `groq` / `llama-3.3-70b-versatile` (D1, final) | llm_client |
+| `LLM_API_KEY` | — (`SecretStr`, never logged; required in `live`/`record`) | llm_client |
+| `LLM_FALLBACK_ENABLED` | `false` | llm_client |
+| `LLM_FALLBACK_PROVIDER` / `LLM_FALLBACK_MODEL` | `google-genai` / `gemini-2.5-flash` | llm_client |
+| `LLM_FALLBACK_API_KEY` | — (`SecretStr`, never logged; required when the fallback is enabled in `live`/`record`) | llm_client |
 | `LLM_MODE` | `live` | llm_client (`live`/`record`/`replay`) |
 | `LLM_TEMPERATURE` | `0` | llm_client |
 | `LLM_TIMEOUT_SEC` / `LLM_MAX_RETRIES` / `LLM_MAX_PARALLEL` | `120` / `3` / `3` | llm_client |
@@ -346,8 +349,8 @@ class RunResult(BaseModel):
 
 Exposed as a frozen Pydantic `Settings` object (`model_config = ConfigDict(frozen=True, extra="forbid")`) via `get_settings()` (`@lru_cache`; tests call `get_settings.cache_clear()`). No `pydantic-settings` dependency.
 
-- **Field names** are the lower-case env var names: `click_repo_url`, `click_base_commit`, `click_release_tag`, `pytest_pin`, `upstream_changes_path`, `llm_provider`, `llm_model`, `llm_api_key`, `llm_mode`, `llm_temperature`, `llm_timeout_sec`, `llm_max_retries`, `llm_max_parallel`, `llm_cache_dir`, `artifacts_dir`, `cache_dir`, `db_path`, `sandbox_image_prefix`, `sandbox_max_parallel`, `sandbox_timeout_sec`, `max_repair_attempts`, `harbor_bin`, `harbor_timeout_sec`, `harbor_max_parallel`, `cors_origins` (comma-separated in env), `log_level`.
-- `llm_api_key: SecretStr | None = None` — never printed; the LLM client reads it with `settings.require_llm_api_key()` (raises `ConfigError` when unset). `settings.sandbox_image` derives `click-sandbox:<sha12>`.
+- **Field names** are the lower-case env var names: `click_repo_url`, `click_base_commit`, `click_release_tag`, `pytest_pin`, `upstream_changes_path`, `llm_provider`, `llm_model`, `llm_api_key`, `llm_fallback_enabled`, `llm_fallback_provider`, `llm_fallback_model`, `llm_fallback_api_key`, `llm_mode`, `llm_temperature`, `llm_timeout_sec`, `llm_max_retries`, `llm_max_parallel`, `llm_cache_dir`, `artifacts_dir`, `cache_dir`, `db_path`, `sandbox_image_prefix`, `sandbox_max_parallel`, `sandbox_timeout_sec`, `max_repair_attempts`, `harbor_bin`, `harbor_timeout_sec`, `harbor_max_parallel`, `cors_origins` (comma-separated in env), `log_level`.
+- `llm_api_key: SecretStr | None = None` and `llm_fallback_api_key: SecretStr | None = None` — never printed or logged (`repr`/`str`/`model_dump_json` show `**********`); `get_llm_client()` unwraps them only to build transports and redacts them from every error, log line and cache entry. `settings.require_llm_api_key()` raises `ConfigError` when the primary key is unset. `llm_fallback_enabled: bool = False` accepts `true/false`, `1/0`, `yes/no`, `on/off`; an empty value means the default. `settings.sandbox_image` derives `click-sandbox:<sha12>`.
 - **Resolution order:** process env > `.env` in the working directory > defaults. Empty values count as unset. Invalid values raise `ConfigError` listing field names only (input values are never echoed).
 - `config.py` is the only module that reads `os.environ`. Modules never call `os.getenv`.
 
@@ -463,16 +466,16 @@ Error body for all non-2xx: `{"error": {"type": "<ExceptionClass>", "message": "
 name = "innodata-task-factory"
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.6", "GitPython>=3.1", "fastapi>=0.110", "uvicorn[standard]>=0.29",
-                "sqlalchemy>=2.0", "<LLM SDK per D1>"]
+                "sqlalchemy>=2.0", "httpx>=0.27", "google-genai>=1.0"]   # D1: Groq REST + Gemini SDK
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.5", "httpx>=0.27"]
+dev = ["pytest>=8", "ruff>=0.5"]
 [project.scripts]
 task-factory = "task_factory.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["task_factory*", "backend*"]
 [tool.setuptools.package-data]
-task_factory = ["templates/harbor/*", "prompts/*"]
+task_factory = ["templates/harbor/*", "prompts/*", "prompts/fixtures/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

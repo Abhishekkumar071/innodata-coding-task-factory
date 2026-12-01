@@ -24,8 +24,11 @@ def test_defaults_are_pinned_values():
     assert s.pytest_pin == PINNED_PYTEST_VERSION == "9.0.2"
     assert s.click_repo_url == "https://github.com/pallets/click.git"
     assert s.upstream_changes_path == Path("artifacts/upstream/CHANGES.md")
-    assert (s.llm_provider, s.llm_model, s.llm_mode) == ("google-genai", "gemini-2.5-flash", "live")
+    assert (s.llm_provider, s.llm_model, s.llm_mode) == ("groq", "llama-3.3-70b-versatile", "live")
     assert s.llm_api_key is None
+    assert s.llm_fallback_enabled is False
+    assert (s.llm_fallback_provider, s.llm_fallback_model) == ("google-genai", "gemini-2.5-flash")
+    assert s.llm_fallback_api_key is None
     assert s.llm_temperature == 0.0
     assert s.harbor_max_parallel == 2 and s.sandbox_max_parallel == 3
     assert s.cors_origins == ["http://localhost:5173"]
@@ -55,7 +58,117 @@ def test_env_overrides_and_type_coercion():
 def test_empty_values_mean_default():
     s = load_settings(environ={"LLM_API_KEY": "", "LLM_MODEL": "   "}, env_file=None)
     assert s.llm_api_key is None
-    assert s.llm_model == "gemini-2.5-flash"
+    assert s.llm_model == "llama-3.3-70b-versatile"
+
+
+# ------------------------------------------------------------- Decision D1: fallback settings
+FALLBACK_SECRET = "AIza-FALLBACK-SUPERSECRET-456"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        ("1", True),
+        ("yes", True),
+        ("on", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        ("off", False),
+    ],
+)
+def test_fallback_enabled_bool_coercion(raw, expected):
+    s = load_settings(environ={"LLM_FALLBACK_ENABLED": raw}, env_file=None)
+    assert s.llm_fallback_enabled is expected
+
+
+@pytest.mark.parametrize("raw", ["maybe", "2", "enabled"])
+def test_fallback_enabled_rejects_non_boolean(raw):
+    with pytest.raises(ConfigError, match="LLM_FALLBACK_ENABLED"):
+        load_settings(environ={"LLM_FALLBACK_ENABLED": raw}, env_file=None)
+
+
+def test_fallback_overrides_from_env():
+    s = load_settings(
+        environ={
+            "LLM_FALLBACK_ENABLED": "true",
+            "LLM_FALLBACK_PROVIDER": "gemini",
+            "LLM_FALLBACK_MODEL": "gemini-2.5-pro",
+            "LLM_FALLBACK_API_KEY": FALLBACK_SECRET,
+        },
+        env_file=None,
+    )
+    assert s.llm_fallback_enabled is True
+    assert (s.llm_fallback_provider, s.llm_fallback_model) == ("gemini", "gemini-2.5-pro")
+    assert s.llm_fallback_api_key is not None
+    assert s.llm_fallback_api_key.get_secret_value() == FALLBACK_SECRET
+
+
+def test_fallback_empty_values_mean_default():
+    s = load_settings(
+        environ={
+            "LLM_FALLBACK_ENABLED": "",
+            "LLM_FALLBACK_PROVIDER": "  ",
+            "LLM_FALLBACK_MODEL": "",
+            "LLM_FALLBACK_API_KEY": "",
+        },
+        env_file=None,
+    )
+    assert s.llm_fallback_enabled is False
+    assert (s.llm_fallback_provider, s.llm_fallback_model) == ("google-genai", "gemini-2.5-flash")
+    assert s.llm_fallback_api_key is None
+
+
+def test_fallback_env_beats_env_file(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "LLM_FALLBACK_ENABLED=true\n"
+        "LLM_FALLBACK_MODEL=from-file\n"
+        f"LLM_FALLBACK_API_KEY={FALLBACK_SECRET}\n",
+        encoding="utf-8",
+    )
+    s = load_settings(
+        environ={"LLM_FALLBACK_ENABLED": "false", "LLM_FALLBACK_MODEL": "from-env"},
+        env_file=env_file,
+    )
+    assert s.llm_fallback_enabled is False  # process env beats .env
+    assert s.llm_fallback_model == "from-env"
+    assert s.llm_fallback_api_key.get_secret_value() == FALLBACK_SECRET  # only in .env
+
+
+def test_fallback_api_key_is_never_printed():
+    s = load_settings(
+        environ={"LLM_API_KEY": SECRET, "LLM_FALLBACK_API_KEY": FALLBACK_SECRET},
+        env_file=None,
+    )
+    for text in (repr(s), str(s), s.model_dump_json(), repr(s.llm_fallback_api_key)):
+        assert FALLBACK_SECRET not in text
+        assert SECRET not in text
+
+
+def test_invalid_config_error_never_echoes_fallback_key():
+    with pytest.raises(ConfigError) as info:
+        load_settings(
+            environ={"LLM_FALLBACK_ENABLED": "maybe", "LLM_FALLBACK_API_KEY": FALLBACK_SECRET},
+            env_file=None,
+        )
+    assert FALLBACK_SECRET not in str(info.value)
+
+
+def test_get_settings_debug_log_never_contains_keys(monkeypatch, caplog):
+    monkeypatch.setenv("LLM_API_KEY", SECRET)
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "true")
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", FALLBACK_SECRET)
+    get_settings.cache_clear()
+    with caplog.at_level("DEBUG", logger="task_factory.config"):
+        settings = get_settings()
+    assert settings.llm_fallback_enabled is True
+    text = caplog.text
+    assert "fallback_enabled=True" in text and "fallback_key_set=True" in text
+    assert "fallback=google-genai/gemini-2.5-flash" in text
+    assert SECRET not in text and FALLBACK_SECRET not in text
 
 
 def test_env_file_parsing_and_precedence(tmp_path):

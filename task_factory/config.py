@@ -34,7 +34,10 @@ LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
 class Settings(BaseModel):
-    """Immutable runtime settings. ``llm_api_key`` is a ``SecretStr`` and never printed."""
+    """Immutable runtime settings.
+
+    ``llm_api_key`` and ``llm_fallback_api_key`` are ``SecretStr`` and never printed.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -45,10 +48,14 @@ class Settings(BaseModel):
     pytest_pin: str = Field(PINNED_PYTEST_VERSION, pattern=r"^\d+(\.\d+){1,2}$")
     upstream_changes_path: Path = Path("artifacts/upstream/CHANGES.md")
 
-    # LLM (Decision D1, provisional)
-    llm_provider: str = "google-genai"
-    llm_model: str = "gemini-2.5-flash"
+    # LLM (Decision D1, final): Groq primary (httpx REST) + optional Gemini fallback.
+    llm_provider: str = "groq"
+    llm_model: str = "llama-3.3-70b-versatile"
     llm_api_key: SecretStr | None = None
+    llm_fallback_enabled: bool = False
+    llm_fallback_provider: str = "google-genai"
+    llm_fallback_model: str = "gemini-2.5-flash"
+    llm_fallback_api_key: SecretStr | None = None
     llm_mode: LLMMode = "live"
     llm_temperature: float = Field(0.0, ge=0.0, le=2.0)
     llm_timeout_sec: float = Field(120.0, gt=0)
@@ -151,12 +158,17 @@ def get_settings() -> Settings:
     """Process-wide cached settings. Tests reset with ``get_settings.cache_clear()``."""
     settings = load_settings()
     logger.debug(
-        "settings loaded: base_commit=%s llm=%s/%s mode=%s key_set=%s",
+        "settings loaded: base_commit=%s llm=%s/%s mode=%s key_set=%s "
+        "fallback_enabled=%s fallback=%s/%s fallback_key_set=%s",
         settings.click_base_commit,
         settings.llm_provider,
         settings.llm_model,
         settings.llm_mode,
         settings.llm_api_key is not None,
+        settings.llm_fallback_enabled,
+        settings.llm_fallback_provider,
+        settings.llm_fallback_model,
+        settings.llm_fallback_api_key is not None,
     )
     return settings
 
