@@ -1,12 +1,53 @@
 
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
 @import "tailwindcss";
 
 :root {
-  font-family: Inter, system-ui, Arial, sans-serif;
+  font-family: 'Inter', system-ui, Arial, sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+
+  color-scheme: light;
+
+  --bg: #F7F6F3;
+  --surface: #FFFFFF;
+  --surface-muted: #F1EFEA;
+  --border: #E4E1DA;
+  --text: #1F2328;
+  --text-muted: #5B6270;
+  --brand: #0F766E;
+  --brand-hover: #115E59;
+  --brand-soft: #E6F4F2;
+  --accent: #F59E0B;
+
+  --success: #15803D;
+  --success-soft: #E8F5EC;
+  --error: #B91C1C;
+  --error-soft: #FCEBEB;
+  --warning: #B45309;
+  --warning-soft: #FDF3E3;
+  --running: #1D4ED8;
+  --running-soft: #E8EEFC;
+  --neutral: #6B7280;
+  --neutral-soft: #F1F2F4;
+}
+
+@theme {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-border: var(--border);
+  --color-text: var(--text);
+  --color-text-muted: var(--text-muted);
+  --color-brand: var(--brand);
+  --color-brand-hover: var(--brand-hover);
+  --color-brand-soft: var(--brand-soft);
+  --color-accent: var(--accent);
+
+  --font-sans: 'Inter', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
 }
 
 * {
@@ -23,6 +64,9 @@ body,
 body {
   min-width: 320px;
   min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 15px;
 }
 
 button,
@@ -30,4 +74,33 @@ input,
 textarea,
 select {
   font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+::selection {
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+
+:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

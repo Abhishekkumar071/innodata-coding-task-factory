@@ -22,6 +22,13 @@ const API_BASE_URL =
 
 const USE_MOCKS = import.meta.env.VITE_USE_MOCKS === '1'
 
+export const DEFAULT_BASE_COMMIT =
+  'cf19179e8e2fd54c601378cec9e0d21bb12b6fb1'
+
+export interface HealthResponse {
+  base_commit?: string
+}
+
 export type TaskLogEvidence =
   | `stage1_attempt_${number}`
   | 'harbor_nop'
@@ -82,6 +89,17 @@ async function apiRequest<T>(
   }
 
   return response.json() as Promise<T>
+}
+
+// Get backend health information
+export function getHealth(): Promise<HealthResponse> {
+  if (USE_MOCKS) {
+    return Promise.resolve({
+      base_commit: DEFAULT_BASE_COMMIT,
+    })
+  }
+
+  return apiRequest<HealthResponse>('/api/health')
 }
 
 // Create a pipeline run
