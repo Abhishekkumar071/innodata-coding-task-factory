@@ -259,6 +259,9 @@ def run_container(spec: ContainerSpec) -> ContainerResult:
             timed_out=True,
             duration_sec=time.monotonic() - started,
         )
+    except BaseException:
+        _kill_container(spec.name)
+        raise
     return ContainerResult(
         exit_code=proc.returncode,
         stdout=proc.stdout,

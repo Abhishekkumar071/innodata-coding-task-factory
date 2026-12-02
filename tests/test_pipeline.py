@@ -208,6 +208,7 @@ def test_happy_path_end_to_end(stubs: Stubs, tmp_path: Path) -> None:
     meta = json.loads((run_dir / "run.json").read_text("utf-8"))
     assert meta["status"] == "completed"
     assert (run_dir / "baseline.json").is_file() and (run_dir / "result.json").is_file()
+    assert (Path("artifacts/validation_evidence") / "baseline.json").is_file()
     state = json.loads((run_dir / "tasks/click-01-alpha/state.json").read_text("utf-8"))
     assert state["status"] == "harbor_passed"
     assert pipeline.active_lock() is None  # lock released
@@ -436,3 +437,67 @@ def test_validate_existing_missing_dir(tmp_path: Path) -> None:
 
     with pytest.raises(NotFound):
         pipeline.validate_existing(tmp_path / "nope")
+
+
+def test_is_pid_alive_checks_current_and_invalid_pids() -> None:
+    import os
+
+    assert pipeline._is_pid_alive(os.getpid()) is True
+    for bad in (0, -1, None, True, "1234"):
+        assert pipeline._is_pid_alive(bad) is False
+
+
+def test_stale_lock_dead_pid_is_recovered(monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = pipeline.lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(json.dumps({"run_id": "run_20261129_000001", "pid": 99999999,
+                                "started_at": "2026-11-29T00:00:00+00:00"}), encoding="utf-8")
+    monkeypatch.setattr(pipeline, "_is_pid_alive", lambda pid: pid != 99999999)
+
+    assert pipeline.active_lock() is None
+    assert not lock.exists()
+
+    lock.write_text(json.dumps({"run_id": "run_20261129_000001", "pid": 99999999}),
+                    encoding="utf-8")
+    with pipeline.RunLock("run_20261129_000002"):
+        info = pipeline.active_lock()
+        assert info is not None and info["run_id"] == "run_20261129_000002"
+    assert not lock.exists()
+
+
+def test_unreadable_lock_respects_grace_period(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import time
+
+    lock = pipeline.lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("{partial", encoding="utf-8")
+    # Fresh unreadable lock is treated as active (writer may still be flushing JSON).
+    assert pipeline.active_lock() == {"run_id": None, "pid": None}
+    with pytest.raises(RunConflict):
+        pipeline.RunLock("run_20261129_000003").acquire()
+
+    old = time.time() - (pipeline._UNREADABLE_LOCK_GRACE_SEC + 5.0)
+    os.utime(lock, (old, old))
+    assert pipeline.active_lock() is None
+    with pipeline.RunLock("run_20261129_000004"):
+        assert lock.is_file()
+
+
+def test_resume_continues_after_backup_wave_interruption(stubs: Stubs) -> None:
+    stubs.fail_synth.add("click-01-alpha")
+    stubs.harbor_crash.add("click-06-foxtrot")
+    with pytest.raises(HarborError):
+        pipeline.run_pipeline(_cfg(), run_id="run_20261129_100014")
+    run_dir = pipeline.run_dir_for("run_20261129_100014")
+    assert pipeline.load_state(run_dir, "click-01-alpha").status == TaskStatus.PRECHECK_FAILED
+    assert pipeline.load_state(run_dir, "click-06-foxtrot").status == TaskStatus.PACKAGED
+
+    stubs.harbor_crash.clear()
+    for key in stubs.calls:
+        stubs.calls[key].clear()
+    result = pipeline.run_pipeline(_cfg(resume_run_id="run_20261129_100014"))
+    assert result.status == "completed"
+    assert sum(t.status == TaskStatus.HARBOR_PASSED for t in result.tasks) == 5
+    assert stubs.calls["synth"] == []
+    assert stubs.calls["harbor"] == ["click-06-foxtrot"]

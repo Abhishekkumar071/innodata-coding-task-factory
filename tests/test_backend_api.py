@@ -305,3 +305,38 @@ def test_reindex_rebuilds_from_artifacts(seeded: TestClient) -> None:
     counts = database.reindex_from_artifacts()
     assert counts == {"runs": 1, "tasks": 1, "packages": 1}
     assert len(seeded.get("/api/tasks").json()) == 1
+
+
+def test_stale_cli_lock_recovers_on_start_run_and_reindex(client: TestClient,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = pipeline.lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(json.dumps({"run_id": "run_20261129_111111", "pid": 99999999}),
+                    encoding="utf-8")
+    run_dir = pipeline.run_dir_for("run_20261129_111111")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(json.dumps({
+        "run_id": "run_20261129_111111", "status": "running",
+        "config": {"base_commit": PINNED_BASE_COMMIT, "count": 1},
+        "started_at": "2026-11-29T11:11:11+00:00",
+    }), encoding="utf-8")
+    monkeypatch.setattr(pipeline, "_is_pid_alive", lambda pid: pid != 99999999)
+
+    database.reindex_from_artifacts()
+    crashed = client.get("/api/runs/run_20261129_111111").json()
+    assert crashed["status"] == "failed" and "interrupted" in crashed["error"]
+
+    resp = client.post("/api/runs", json=_body())
+    assert resp.status_code == 202
+    client.service.wait(10)  # type: ignore[attr-defined]
+
+
+def test_validate_while_run_active_is_409(seeded: TestClient, fake: FakePipeline) -> None:
+    fake.release.clear()
+    try:
+        assert seeded.post("/api/runs", json=_body()).status_code == 202
+        resp = seeded.post(f"/api/tasks/{TASK_ID}/validate")
+        assert resp.status_code == 409 and resp.json()["error"]["type"] == "RunConflict"
+    finally:
+        fake.release.set()
+        seeded.service.wait(10)  # type: ignore[attr-defined]

@@ -162,6 +162,22 @@ def test_run_container_kills_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None
     assert killed == [["docker", "rm", "-f", "tf-t"]]
 
 
+def test_run_container_kills_on_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[list[str]] = []
+
+    def fake_run(argv, **_kw):  # type: ignore[no-untyped-def]
+        if argv[:2] == ["docker", "run"]:
+            raise KeyboardInterrupt
+        killed.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    with pytest.raises(KeyboardInterrupt):
+        sp.run_container(sp.ContainerSpec(image="i", command=("true",), name="tf-int",
+                                          timeout_sec=1))
+    assert killed == [["docker", "rm", "-f", "tf-int"]]
+
+
 def test_run_container_without_docker_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     def missing(*_a, **_kw):  # type: ignore[no-untyped-def]
         raise FileNotFoundError
