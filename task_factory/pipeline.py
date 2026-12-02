@@ -867,7 +867,7 @@ def _mutate(state: _RunState, record: TaskRecord) -> TaskRecord:
         state.sink.emit("mutate", f"mutation testing failed: {type(exc).__name__}",
                         task_id=record.task_id, level="error", data={"error": str(exc)[:1000]})
         return record
-    killed = sum(1 for m in mutants if m.reward is not None and m.reward < 1.0)
+    killed = sum(1 for m in mutants if m.accepted)
     record = record.model_copy(update={"validations": [*record.validations, *mutants]})
     save_state(state.run_dir, record)
     state.sink.emit("mutate", f"{killed}/{len(mutants)} mutants killed", task_id=record.task_id,
@@ -917,7 +917,7 @@ def mutate_one(task_dir: Path, *, run_id: str, max_mutants: int = 3,
         task_dir, require_run_id(run_id), max_mutants=max_mutants,
     )
     if sink:
-        killed = sum(1 for o in outcomes if o.reward is not None and o.reward < 1.0)
+        killed = sum(1 for o in outcomes if o.accepted)
         sink.emit("mutate", f"{killed}/{len(outcomes)} mutants killed",
                   task_id=task_id, data={"killed": killed, "total": len(outcomes)})
     return outcomes

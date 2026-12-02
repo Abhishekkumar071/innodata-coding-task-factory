@@ -512,6 +512,16 @@ def test_mutate_one_validates_package_and_emits_events(stubs: Stubs, sample_task
     events = pipeline.read_events(tmp_path / "events.jsonl")
     assert events[-1].stage == "mutate" and events[-1].data == {"killed": 1, "total": 1}
 
+    # Crashed mutant (reward=0.0, accepted=False) must NOT count as killed.
+    crashed = ValidationOutcome(task_id=sample_task_dir.name, mode="mutant", reward=0.0,
+                                passed_feature=0, total_feature=7, passed_regression=0,
+                                total_regression=1, duration_sec=1, log_path="m2",
+                                mutant_id="m02", accepted=False, status="error")
+    stubs.modules_map["mutation_tester"].run_mutations = lambda *_a, **_k: [crashed]  # type: ignore[attr-defined]
+    pipeline.mutate_one(sample_task_dir, run_id="run_20261202_010000", sink=sink)
+    events = pipeline.read_events(tmp_path / "events.jsonl")
+    assert events[-1].stage == "mutate" and events[-1].data == {"killed": 0, "total": 1}
+
     broken = tmp_path / "click-02-broken"
     broken.mkdir()
     (broken / "task.toml").write_text("not toml", encoding="utf-8")

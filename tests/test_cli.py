@@ -240,15 +240,19 @@ def test_mutate_happy_path_and_missing_dir(capsys, monkeypatch, sample_task_dir,
                           passed_feature=3, total_feature=7, passed_regression=10,
                           total_regression=10, duration_sec=1.0, log_path="m1",
                           mutant_id="m01", accepted=True, status="ok"),
+        ValidationOutcome(task_id=sample_task_dir.name, mode="mutant", reward=0.0,
+                          passed_feature=0, total_feature=7, passed_regression=0,
+                          total_regression=10, duration_sec=1.0, log_path="m2",
+                          mutant_id="m02", accepted=False, status="error"),
         ValidationOutcome(task_id=sample_task_dir.name, mode="mutant", reward=1.0,
                           passed_feature=7, total_feature=7, passed_regression=10,
-                          total_regression=10, duration_sec=1.0, log_path="m2",
-                          mutant_id="m02", accepted=False, status="ok"),
+                          total_regression=10, duration_sec=1.0, log_path="m3",
+                          mutant_id="m03", accepted=False, status="ok"),
     ]
     fake_tester = SimpleNamespace(run_mutations=lambda d, r, max_mutants=3: outcomes)
     monkeypatch.setattr(pipeline, "_dep", lambda name: fake_tester)
-    code, out, _ = _run(capsys, "mutate", "--task", str(sample_task_dir), "--max-mutants", "2")
-    assert code == 0 and out["killed"] == 1 and out["total"] == 2
+    code, out, _ = _run(capsys, "mutate", "--task", str(sample_task_dir), "--max-mutants", "3")
+    assert code == 0 and out["killed"] == 1 and out["total"] == 3
 
 
 def test_report_lists_runs(capsys) -> None:
