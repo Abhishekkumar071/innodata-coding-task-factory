@@ -907,6 +907,22 @@ def validate_one(task_dir: Path, *, run_id: str,
     return outcomes
 
 
+def mutate_one(task_dir: Path, *, run_id: str, max_mutants: int = 3,
+               sink: EventSink | None = None) -> list[ValidationOutcome]:
+    """Run mutation testing on one validated package (used by CLI and backend)."""
+    task_dir = Path(task_dir)
+    task_id = require_task_id(task_dir.name)
+    importlib.import_module("task_factory.harbor_writer").validate_package(task_dir)
+    outcomes = _dep("mutation_tester").run_mutations(
+        task_dir, require_run_id(run_id), max_mutants=max_mutants,
+    )
+    if sink:
+        killed = sum(1 for o in outcomes if o.reward is not None and o.reward < 1.0)
+        sink.emit("mutate", f"{killed}/{len(outcomes)} mutants killed",
+                  task_id=task_id, data={"killed": killed, "total": len(outcomes)})
+    return outcomes
+
+
 def validate_existing(tasks_dir: Path, on_event: EventCallback | None = None, *,
                       run_id: str | None = None) -> list[ValidationOutcome]:
     """Validate every shipped package with Harbor; no LLM key needed (judge path B).
@@ -974,6 +990,7 @@ __all__ = [
     "load_run_records",
     "load_state",
     "missing_dependencies",
+    "mutate_one",
     "new_run_id",
     "read_events",
     "require_run_id",

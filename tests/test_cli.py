@@ -268,3 +268,25 @@ def test_report_reindex(capsys) -> None:
     code, out, _ = _run(capsys, "report", "--reindex")
     database.dispose_engines()
     assert code == 0 and out["reindexed"] == {"runs": 0, "tasks": 0, "packages": 0}
+
+
+def test_doctor_and_validate_run_without_api_key(
+    capsys, monkeypatch: pytest.MonkeyPatch, sample_task_dir: Path,
+) -> None:
+    from task_factory.config import get_settings
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_MODE", "live")
+    get_settings.cache_clear()
+    monkeypatch.setattr(cli, "_probe",
+                        lambda args: (True, "harbor 0.25.3" if args[0] == "harbor" else "ok"))
+    monkeypatch.setattr(pipeline, "missing_dependencies", lambda _cfg: [])
+    code, doc_out, _ = _run(capsys, "doctor")
+    assert code == 0 and doc_out["ok"]
+
+    monkeypatch.setattr(pipeline, "validate_existing", lambda _d, _cb: [
+        _outcome(sample_task_dir.name, "harbor_nop"),
+        _outcome(sample_task_dir.name, "harbor_oracle"),
+    ])
+    code, val_out, _ = _run(capsys, "validate", "--tasks", str(sample_task_dir.parent))
+    assert code == 0 and val_out["ok"]

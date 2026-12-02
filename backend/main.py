@@ -445,6 +445,13 @@ def create_app(*, service: RunService | None = None, reindex_on_startup: bool = 
             pkg = _package_dir(s, task_id)
         return service.validate_task(task_id, pkg)
 
+    @app.post("/api/tasks/{task_id}/mutate", response_model=list[ValidationOutcome])
+    def mutate_task(task_id: str, request: Request) -> list[ValidationOutcome]:
+        service = svc(request)
+        with database.session_scope(service.engine) as s:
+            pkg = _package_dir(s, task_id)
+        return service.mutate_task(task_id, pkg)
+
     @app.get("/api/tasks/{task_id}/logs/{evidence}", response_class=PlainTextResponse)
     def task_logs(task_id: str, evidence: str, request: Request) -> PlainTextResponse:
         with database.session_scope(svc(request).engine) as s:
