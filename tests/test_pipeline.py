@@ -501,3 +501,45 @@ def test_resume_continues_after_backup_wave_interruption(stubs: Stubs) -> None:
     assert sum(t.status == TaskStatus.HARBOR_PASSED for t in result.tasks) == 5
     assert stubs.calls["synth"] == []
     assert stubs.calls["harbor"] == ["click-06-foxtrot"]
+
+
+def test_mutate_one_validates_package_and_emits_events(stubs: Stubs, sample_task_dir: Path,
+                                                      tmp_path: Path) -> None:
+    sink = pipeline.EventSink("run_20261202_010000", tmp_path / "events.jsonl")
+    outcomes = pipeline.mutate_one(sample_task_dir, run_id="run_20261202_010000",
+                                   max_mutants=2, sink=sink)
+    assert len(outcomes) == 1 and stubs.calls["mutate"] == [sample_task_dir.name]
+    events = pipeline.read_events(tmp_path / "events.jsonl")
+    assert events[-1].stage == "mutate" and events[-1].data == {"killed": 1, "total": 1}
+
+    # Crashed mutant (reward=0.0, accepted=False) must NOT count as killed.
+    crashed = ValidationOutcome(task_id=sample_task_dir.name, mode="mutant", reward=0.0,
+                                passed_feature=0, total_feature=7, passed_regression=0,
+                                total_regression=1, duration_sec=1, log_path="m2",
+                                mutant_id="m02", accepted=False, status="error")
+    stubs.modules_map["mutation_tester"].run_mutations = lambda *_a, **_k: [crashed]  # type: ignore[attr-defined]
+    pipeline.mutate_one(sample_task_dir, run_id="run_20261202_010000", sink=sink)
+    events = pipeline.read_events(tmp_path / "events.jsonl")
+    assert events[-1].stage == "mutate" and events[-1].data == {"killed": 0, "total": 1}
+
+    broken = tmp_path / "click-02-broken"
+    broken.mkdir()
+    (broken / "task.toml").write_text("not toml", encoding="utf-8")
+    from task_factory.errors import ScopeViolation
+
+    with pytest.raises(ScopeViolation):
+        pipeline.mutate_one(broken, run_id="run_20261202_010000")
+
+
+def test_validate_existing_requires_no_api_key(stubs: Stubs, sample_task_dir: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    from task_factory.config import get_settings
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_MODE", "live")
+    get_settings.cache_clear()
+    stubs.modules_map["llm_client"].get_llm_client = lambda *_a, **_k: pytest.fail(  # type: ignore[attr-defined]
+        "validate_existing must not initialize llm_client"
+    )
+    outcomes = pipeline.validate_existing(sample_task_dir.parent, run_id="run_20261202_010001")
+    assert len(outcomes) == 2 and all(o.accepted for o in outcomes)

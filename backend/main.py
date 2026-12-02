@@ -173,8 +173,7 @@ def _task_summary(session: Any, row: TaskRow) -> TaskSummary:
         difficulty=row.difficulty, target_files=json.loads(row.target_files_json or "[]"),
         status=row.status, repair_attempts=row.repair_attempts,
         nop_reward=nop.reward if nop else None, oracle_reward=oracle.reward if oracle else None,
-        mutation_killed=sum(1 for m in mutants.values()
-                            if m.reward is not None and m.reward < 1.0),
+        mutation_killed=sum(1 for m in mutants.values() if m.accepted),
         mutation_total=len(mutants),
     )
 
@@ -444,6 +443,13 @@ def create_app(*, service: RunService | None = None, reindex_on_startup: bool = 
         with database.session_scope(service.engine) as s:
             pkg = _package_dir(s, task_id)
         return service.validate_task(task_id, pkg)
+
+    @app.post("/api/tasks/{task_id}/mutate", response_model=list[ValidationOutcome])
+    def mutate_task(task_id: str, request: Request) -> list[ValidationOutcome]:
+        service = svc(request)
+        with database.session_scope(service.engine) as s:
+            pkg = _package_dir(s, task_id)
+        return service.mutate_task(task_id, pkg)
 
     @app.get("/api/tasks/{task_id}/logs/{evidence}", response_class=PlainTextResponse)
     def task_logs(task_id: str, evidence: str, request: Request) -> PlainTextResponse:

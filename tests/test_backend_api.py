@@ -24,11 +24,12 @@ SEED_RUN = "run_20261129_090000"
 
 
 def _outcome(mode: str, reward: float, *, mutant_id: str | None = None,
-             log_path: str = "") -> ValidationOutcome:
+             log_path: str = "", accepted: bool = True,
+             status: str = "ok") -> ValidationOutcome:
     return ValidationOutcome(task_id=TASK_ID, mode=mode, reward=reward, passed_feature=0,
                              total_feature=7, passed_regression=2434, total_regression=2434,
-                             duration_sec=1.5, log_path=log_path, accepted=True, status="ok",
-                             mutant_id=mutant_id)
+                             duration_sec=1.5, log_path=log_path, accepted=accepted,
+                             status=status, mutant_id=mutant_id)  # type: ignore[arg-type]
 
 
 def seed_run(run_id: str, task: SynthesizedTask, on_event=None) -> Path:  # type: ignore[no-untyped-def]
@@ -42,7 +43,8 @@ def seed_run(run_id: str, task: SynthesizedTask, on_event=None) -> Path:  # type
                               validations=[_outcome("harbor_nop", 0.0),
                                            _outcome("harbor_oracle", 1.0),
                                            _outcome("mutant", 0.5, mutant_id="m01"),
-                                           _outcome("mutant", 1.0, mutant_id="m02")])
+                                           _outcome("mutant", 1.0, mutant_id="m02",
+                                                    accepted=False)])
     pipeline.save_state(run_dir, record)
     sink.emit("package", "packaged", task_id=TASK_ID, data={"status": "harbor_passed"})
     attempt = run_dir / "tasks" / TASK_ID / "attempts" / "a1"
@@ -65,6 +67,12 @@ class FakePipeline:
         self.release.set()
         self.calls: list = []
         self.validate_calls: list = []
+        self.mutate_calls: list = []
+        self.mutant_outcomes: list[ValidationOutcome] = [
+            _outcome("mutant", 0.5, mutant_id="m01", accepted=True),
+            _outcome("mutant", 0.0, mutant_id="m02", accepted=False, status="error"),
+            _outcome("mutant", 1.0, mutant_id="m03", accepted=False),
+        ]
 
     def run(self, cfg, on_event, *, run_id):  # type: ignore[no-untyped-def]
         self.calls.append((cfg, run_id))
@@ -77,6 +85,11 @@ class FakePipeline:
         sink.emit("harbor_nop", "reward 0.0", task_id=TASK_ID)
         return [_outcome("harbor_nop", 0.0), _outcome("harbor_oracle", 1.0)]
 
+    def mutate(self, package_path, *, run_id, sink):  # type: ignore[no-untyped-def]
+        self.mutate_calls.append((Path(package_path).name, run_id))
+        sink.emit("mutate", "mutants evaluated", task_id=TASK_ID)
+        return list(self.mutant_outcomes)
+
 
 @pytest.fixture
 def fake(sample_synthesized_task) -> FakePipeline:
@@ -87,7 +100,8 @@ def fake(sample_synthesized_task) -> FakePipeline:
 def client(fake: FakePipeline, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(backend_main.sandbox_precheck, "docker_available", lambda: True)
     monkeypatch.setattr(backend_main, "_harbor_version", lambda binary: "0.25.3")
-    service = RunService(database.get_engine(), run_fn=fake.run, validate_fn=fake.validate)
+    service = RunService(database.get_engine(), run_fn=fake.run, validate_fn=fake.validate,
+                         mutate_fn=fake.mutate)
     with TestClient(backend_main.create_app(service=service)) as c:
         c.service = service  # type: ignore[attr-defined]
         yield c
@@ -103,7 +117,8 @@ def seeded(sample_synthesized_task, fake, monkeypatch):  # type: ignore[no-untyp
     (evidence / "pytest.log").write_bytes(b"nop log\n")
     monkeypatch.setattr(backend_main.sandbox_precheck, "docker_available", lambda: True)
     monkeypatch.setattr(backend_main, "_harbor_version", lambda binary: "0.25.3")
-    service = RunService(database.get_engine(), run_fn=fake.run, validate_fn=fake.validate)
+    service = RunService(database.get_engine(), run_fn=fake.run, validate_fn=fake.validate,
+                         mutate_fn=fake.mutate)
     with TestClient(backend_main.create_app(service=service)) as c:  # reindexes on startup
         c.service = service  # type: ignore[attr-defined]
         yield c
@@ -340,3 +355,53 @@ def test_validate_while_run_active_is_409(seeded: TestClient, fake: FakePipeline
     finally:
         fake.release.set()
         seeded.service.wait(10)  # type: ignore[attr-defined]
+
+
+def test_mutate_endpoint_persists_replaces_and_handles_errors(
+    seeded: TestClient, fake: FakePipeline,
+) -> None:
+    resp = seeded.post(f"/api/tasks/{TASK_ID}/mutate")
+    assert resp.status_code == 200
+    assert [o["mutant_id"] for o in resp.json()] == ["m01", "m02", "m03"]
+    name, run_id = fake.mutate_calls[0]
+    assert name == TASK_ID and pipeline.RUN_ID_RE.fullmatch(run_id)
+
+    summary = seeded.get("/api/tasks").json()[0]
+    # Only m01 (accepted=True) is counted as killed; crashed m02 (reward=0.0, status=error)
+    # and surviving m03 (reward=1.0) are excluded.
+    assert (summary["mutation_killed"], summary["mutation_total"]) == (1, 3)
+
+    # Re-running /mutate replaces prior mutant rows rather than leaving stale mutants behind.
+    fake.mutant_outcomes = [_outcome("mutant", 0.5, mutant_id="m01")]
+    assert seeded.post(f"/api/tasks/{TASK_ID}/mutate").status_code == 200
+    summary = seeded.get("/api/tasks").json()[0]
+    assert (summary["mutation_killed"], summary["mutation_total"]) == (1, 1)
+
+    database.reindex_from_artifacts()
+    summary = seeded.get("/api/tasks").json()[0]
+    assert (summary["mutation_killed"], summary["mutation_total"]) == (1, 1)
+
+    assert seeded.post("/api/tasks/click-42-missing/mutate").status_code == 404
+    assert seeded.post("/api/tasks/../mutate").status_code in (400, 404)
+
+    fake.release.clear()
+    try:
+        assert seeded.post("/api/runs", json=_body()).status_code == 202
+        conflict = seeded.post(f"/api/tasks/{TASK_ID}/mutate")
+        assert conflict.status_code == 409 and conflict.json()["error"]["type"] == "RunConflict"
+    finally:
+        fake.release.set()
+        seeded.service.wait(10)  # type: ignore[attr-defined]
+
+
+def test_mutate_endpoint_maps_missing_mutation_tester_to_500(
+    seeded: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(_name: str):  # type: ignore[no-untyped-def]
+        raise pipeline.DependencyUnavailable("task_factory.mutation_tester is not available yet")
+
+    monkeypatch.setattr(pipeline, "_dep", missing)
+    seeded.service._mutate_fn = pipeline.mutate_one  # type: ignore[attr-defined]
+    resp = seeded.post(f"/api/tasks/{TASK_ID}/mutate")
+    assert resp.status_code == 500
+    assert resp.json()["error"]["type"] == "DependencyUnavailable"

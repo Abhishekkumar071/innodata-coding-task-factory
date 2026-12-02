@@ -188,6 +188,23 @@ def add_validations(engine: Engine, outcomes: list[ValidationOutcome]) -> None:
                 s.add(_validation_row(o))
 
 
+def replace_mutant_validations(engine: Engine, task_id: str,
+                               outcomes: list[ValidationOutcome]) -> None:
+    """Replace mutant outcomes for ``task_id`` so re-running /mutate keeps exact counts."""
+    with write_lock, session_scope(engine) as s:
+        if s.get(TaskRow, task_id) is None:
+            return
+        s.execute(
+            delete(ValidationRow).where(
+                ValidationRow.task_id == task_id,
+                ValidationRow.mode == "mutant",
+            )
+        )
+        for o in outcomes:
+            if o.task_id == task_id:
+                s.add(_validation_row(o))
+
+
 # --------------------------------------------------------------------------------------
 # Indexer (filesystem -> DB)
 # --------------------------------------------------------------------------------------
@@ -245,12 +262,17 @@ def index_run(engine: Engine, run_id: str) -> int:
     records = pipeline.load_run_records(run_dir)
     for record in records:
         upsert_task(engine, record)
-    if meta.get("kind") == "validate":
+    kind = meta.get("kind")
+    if kind in ("validate", "mutate"):
         outcomes_path = run_dir / "validation.json"
         if outcomes_path.is_file():
             outcomes = [ValidationOutcome.model_validate(o)
                         for o in json.loads(outcomes_path.read_text(encoding="utf-8"))]
-            add_validations(engine, outcomes)
+            if kind == "mutate":
+                for tid in sorted({o.task_id for o in outcomes}):
+                    replace_mutant_validations(engine, tid, outcomes)
+            else:
+                add_validations(engine, outcomes)
     return len(records)
 
 
@@ -301,6 +323,7 @@ __all__ = [
     "init_db",
     "list_validation_rows",
     "reindex_from_artifacts",
+    "replace_mutant_validations",
     "session_scope",
     "set_run_status",
     "upsert_run",

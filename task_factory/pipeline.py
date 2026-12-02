@@ -867,7 +867,7 @@ def _mutate(state: _RunState, record: TaskRecord) -> TaskRecord:
         state.sink.emit("mutate", f"mutation testing failed: {type(exc).__name__}",
                         task_id=record.task_id, level="error", data={"error": str(exc)[:1000]})
         return record
-    killed = sum(1 for m in mutants if m.reward is not None and m.reward < 1.0)
+    killed = sum(1 for m in mutants if m.accepted)
     record = record.model_copy(update={"validations": [*record.validations, *mutants]})
     save_state(state.run_dir, record)
     state.sink.emit("mutate", f"{killed}/{len(mutants)} mutants killed", task_id=record.task_id,
@@ -904,6 +904,22 @@ def validate_one(task_dir: Path, *, run_id: str,
             sink.emit(o.mode, f"reward {o.reward} ({'accepted' if o.accepted else 'not accepted'})",
                       task_id=task_id, level="info" if o.accepted else "error",
                       data={"reward": o.reward, "accepted": o.accepted, "status": o.status})
+    return outcomes
+
+
+def mutate_one(task_dir: Path, *, run_id: str, max_mutants: int = 3,
+               sink: EventSink | None = None) -> list[ValidationOutcome]:
+    """Run mutation testing on one validated package (used by CLI and backend)."""
+    task_dir = Path(task_dir)
+    task_id = require_task_id(task_dir.name)
+    importlib.import_module("task_factory.harbor_writer").validate_package(task_dir)
+    outcomes = _dep("mutation_tester").run_mutations(
+        task_dir, require_run_id(run_id), max_mutants=max_mutants,
+    )
+    if sink:
+        killed = sum(1 for o in outcomes if o.accepted)
+        sink.emit("mutate", f"{killed}/{len(outcomes)} mutants killed",
+                  task_id=task_id, data={"killed": killed, "total": len(outcomes)})
     return outcomes
 
 
@@ -974,6 +990,7 @@ __all__ = [
     "load_run_records",
     "load_state",
     "missing_dependencies",
+    "mutate_one",
     "new_run_id",
     "read_events",
     "require_run_id",

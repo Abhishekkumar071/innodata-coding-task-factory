@@ -28,18 +28,21 @@ logger = logging.getLogger("backend.service")
 
 PipelineFn = Callable[..., object]
 ValidateFn = Callable[..., list[ValidationOutcome]]
+MutateFn = Callable[..., list[ValidationOutcome]]
 
 
 class RunService:
     def __init__(self, engine: Engine, *, run_fn: PipelineFn | None = None,
-                 validate_fn: ValidateFn | None = None) -> None:
+                 validate_fn: ValidateFn | None = None,
+                 mutate_fn: MutateFn | None = None) -> None:
         self.engine = engine
         self._run_fn = run_fn or pipeline.run_pipeline
         self._validate_fn = validate_fn or pipeline.validate_one
+        self._mutate_fn = mutate_fn or pipeline.mutate_one
         self._guard = threading.Lock()
         self._thread: threading.Thread | None = None
         self._active_run: str | None = None
-        self._busy = False  # synchronous validate in progress
+        self._busy = False  # synchronous validate/mutate in progress
 
     # ------------------------------------------------------------------ state
     def active_run_id(self) -> str | None:
@@ -101,9 +104,17 @@ class RunService:
             if record is not None:
                 database.upsert_task(self.engine, record)
 
-    # ------------------------------------------------------------------ validate
-    def validate_task(self, task_id: str, package_path: Path) -> list[ValidationOutcome]:
-        """Synchronous Harbor nop/oracle for one package (IMPLEMENTATION §5)."""
+    # ------------------------------------------------------------------ validate / mutate
+    def _run_task_action(
+        self,
+        *,
+        kind: str,
+        task_id: str,
+        package_path: Path,
+        action_fn: Callable[..., list[ValidationOutcome]],
+        persist_fn: Callable[[list[ValidationOutcome]], None],
+    ) -> list[ValidationOutcome]:
+        """Run a synchronous single-task Harbor/mutation action under RunLock."""
         if not package_path.is_dir():
             raise NotFound(f"task package not found: {task_id}")
         with self._guard:
@@ -116,28 +127,50 @@ class RunService:
             run_dir = pipeline.run_dir_for(run_id)
             with pipeline.RunLock(run_id):
                 sink = pipeline.EventSink(run_id, run_dir / "events.jsonl")
-                _write_meta(run_dir, run_id, "running")
-                sink.emit("run", "started", data={"kind": "validate", "task_id": task_id})
+                _write_meta(run_dir, run_id, "running", kind=kind)
+                sink.emit("run", "started", data={"kind": kind, "task_id": task_id})
                 try:
-                    outcomes = self._validate_fn(package_path, run_id=run_id, sink=sink)
+                    outcomes = action_fn(package_path, run_id=run_id, sink=sink)
                 except BaseException as exc:
-                    _write_meta(run_dir, run_id, "failed", error=str(exc)[:2000])
+                    _write_meta(run_dir, run_id, "failed", kind=kind, error=str(exc)[:2000])
                     sink.emit("run", "failed", level="error", data={"error": str(exc)[:2000]})
                     raise
                 write_text_lf(run_dir / "validation.json", json.dumps(
                     [o.model_dump(mode="json") for o in outcomes], indent=2))
-                _write_meta(run_dir, run_id, "completed")
+                _write_meta(run_dir, run_id, "completed", kind=kind)
                 sink.emit("run", "completed", data={"outcomes": len(outcomes)})
-            database.add_validations(self.engine, outcomes)
+            persist_fn(outcomes)
             return outcomes
         finally:
             with self._guard:
                 self._busy = False
 
+    def validate_task(self, task_id: str, package_path: Path) -> list[ValidationOutcome]:
+        """Synchronous Harbor nop/oracle for one package (IMPLEMENTATION §5)."""
+        return self._run_task_action(
+            kind="validate",
+            task_id=task_id,
+            package_path=package_path,
+            action_fn=self._validate_fn,
+            persist_fn=lambda outcomes: database.add_validations(self.engine, outcomes),
+        )
 
-def _write_meta(run_dir: Path, run_id: str, status: str, *, error: str | None = None) -> None:
+    def mutate_task(self, task_id: str, package_path: Path) -> list[ValidationOutcome]:
+        """Synchronous mutation testing for one package (IMPLEMENTATION §5)."""
+        return self._run_task_action(
+            kind="mutate",
+            task_id=task_id,
+            package_path=package_path,
+            action_fn=self._mutate_fn,
+            persist_fn=lambda outcomes: database.replace_mutant_validations(
+                self.engine, task_id, outcomes),
+        )
+
+
+def _write_meta(run_dir: Path, run_id: str, status: str, *, kind: str = "validate",
+                error: str | None = None) -> None:
     now = datetime.now(UTC).isoformat()
-    meta = {"kind": "validate", "run_id": run_id, "status": status, "error": error,
+    meta = {"kind": kind, "run_id": run_id, "status": status, "error": error,
             "started_at": now if status == "running" else None,
             "finished_at": None if status == "running" else now}
     path = run_dir / "run.json"
