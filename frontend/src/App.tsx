@@ -4,26 +4,25 @@ import PipelineRunner from './features/pipeline/PipelineRunner'
 import VariationsTable from './features/variations/VariationsTable'
 import TaskInspector from './features/task-inspector/TaskInspector'
 import type { TaskSummary } from './types/api'
+import logo from './assets/logo.svg'
+
 type ActivePage = 'pipeline' | 'variations' | 'inspector'
 
 const navigation = [
   {
     id: 'pipeline' as ActivePage,
-    label: 'Pipeline Runner',
-    number: '01',
-    description: 'Configure and monitor task generation',
+    label: 'Generate',
+    description: 'Create verified coding tasks',
   },
   {
     id: 'variations' as ActivePage,
-    label: 'Variations',
-    number: '02',
-    description: 'Explore generated coding tasks',
+    label: 'Tasks',
+    description: 'Explore generated tasks',
   },
   {
     id: 'inspector' as ActivePage,
-    label: 'Task Inspector',
-    number: '03',
-    description: 'Inspect task files and validation',
+    label: 'Details',
+    description: 'Inspect task files and results',
   },
 ]
 
@@ -31,186 +30,204 @@ function App() {
   const [activePage, setActivePage] = useState<ActivePage>('pipeline')
   const [selectedTask, setSelectedTask] = useState<TaskSummary | null>(null)
 
+  const currentPage = navigation.find(
+    (item) => item.id === activePage,
+  )!
+
   const handleSelectTask = (task: TaskSummary) => {
     setSelectedTask(task)
     setActivePage('inspector')
   }
 
-  const currentPage = navigation.find(
-    (item) => item.id === activePage
-  )!
-
   const renderPage = () => {
-  switch (activePage) {
-    case 'pipeline':
-      return <PipelineRunner />
+    switch (activePage) {
+      case 'pipeline':
+        return <PipelineRunner />
 
-    case 'variations':
-      return (
-        <VariationsTable onSelectTask={handleSelectTask} />
-      )
+      case 'variations':
+        return <VariationsTable onSelectTask={handleSelectTask} />
 
-    case 'inspector':
-      return <TaskInspector task={selectedTask} />
+      case 'inspector':
+        return <TaskInspector task={selectedTask} />
+    }
   }
-}
 
   return (
-    <div className="min-h-screen bg-[#080d18] text-slate-100">
+    <div className="min-h-screen bg-bg text-text">
       <div className="flex min-h-screen">
-
         {/* Sidebar */}
-        <aside className="hidden w-[260px] shrink-0 border-r border-white/[0.07] bg-[#0c1322] lg:flex lg:flex-col">
-
-          <div className="border-b border-white/[0.07] px-6 py-7">
+        <aside className="hidden w-[240px] shrink-0 flex-col border-r border-border bg-surface lg:flex">
+          <div className="border-b border-border px-5 py-5">
             <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-lg font-bold shadow-lg shadow-blue-600/20">
-                C
-              </div>
+              <img
+                src={logo}
+                alt="Task Factory"
+                className="h-10 w-10"
+              />
               <div>
-                <h1 className="text-base font-bold tracking-tight text-white">
-                  Coding Task
+                <h1 className="text-base font-bold tracking-tight text-text">
+                  Task Factory
                 </h1>
-                <p className="text-xs font-medium text-slate-500">
-                  FACTORY CONTROL ROOM
+                <p className="mt-0.5 text-xs text-text-muted">
+                  by Team Innodata · Track 1
                 </p>
               </div>
             </div>
           </div>
 
-          <div className="px-4 pt-8">
-            <p className="mb-3 px-3 text-[10px] font-bold uppercase tracking-[0.18em] text-slate-500">
+          <nav className="flex-1 px-3 py-6">
+            <p className="mb-3 px-3 text-xs font-semibold text-text-muted">
               Workspace
             </p>
 
-            <nav className="space-y-2">
-              {navigation.map((item) => {
+            <div className="space-y-1">
+              {navigation.map((item, index) => {
                 const isActive = activePage === item.id
 
                 return (
                   <button
                     key={item.id}
+                    type="button"
                     onClick={() => setActivePage(item.id)}
-                    className={`group flex w-full items-center gap-3 rounded-xl border px-3 py-3 text-left transition-all duration-200 ${
+                    aria-current={isActive ? 'page' : undefined}
+                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors ${
                       isActive
-                        ? 'border-blue-500/20 bg-blue-500/10 text-white'
-                        : 'border-transparent text-slate-400 hover:border-white/[0.06] hover:bg-white/[0.04] hover:text-white'
+                        ? 'bg-brand-soft text-brand'
+                        : 'text-text-muted hover:bg-surface-muted hover:text-text'
                     }`}
                   >
                     <span
-                      className={`flex h-9 w-9 items-center justify-center rounded-lg text-xs font-bold ${
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-sm font-semibold ${
                         isActive
-                          ? 'bg-blue-500 text-white'
-                          : 'bg-slate-800 text-slate-400 group-hover:bg-slate-700'
+                          ? 'bg-brand text-white'
+                          : 'bg-surface-muted text-text-muted'
                       }`}
                     >
-                      {item.number}
+                      {String(index + 1).padStart(2, '0')}
                     </span>
 
                     <span className="min-w-0 flex-1">
                       <span className="block text-sm font-semibold">
                         {item.label}
                       </span>
-                      <span className="mt-1 block text-[11px] text-slate-500">
+                      <span className="mt-1 block text-xs text-text-muted">
                         {item.description}
                       </span>
                     </span>
-
-                    {isActive && (
-                      <span className="h-2 w-2 rounded-full bg-blue-400" />
-                    )}
                   </button>
                 )
               })}
-            </nav>
-          </div>
+            </div>
+          </nav>
 
-          <div className="mt-auto border-t border-white/[0.07] p-5">
-            <div className="rounded-xl border border-white/[0.06] bg-white/[0.03] p-4">
-              <p className="text-xs font-semibold text-slate-300">
-                Innodata Hackathon
+          <div className="border-t border-border p-4">
+            <div className="rounded-xl border border-border bg-surface-muted p-4">
+              <p className="text-sm font-semibold text-text">
+                Target repository
               </p>
-              <p className="mt-1 text-[11px] text-slate-500">
-                Coding Task Factory · Track 1
+              <p className="mt-2 text-sm text-text-muted">
+                pallets/click
+              </p>
+              <p className="mt-1 font-mono text-xs text-text-muted">
+                Version 8.5.1
+              </p>
+              <p className="mt-2 font-mono text-xs text-text-muted">
+                cf19179
               </p>
             </div>
           </div>
         </aside>
 
-        {/* Main Content */}
-        <main className="min-w-0 flex-1">
-
-          {/* Top Header */}
-          <header className="sticky top-0 z-20 border-b border-white/[0.07] bg-[#0b1220]/95 backdrop-blur-xl">
-            <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 sm:px-8">
-
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                  <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-slate-500">
-                    INNODATA / CODING TASK FACTORY
-                  </p>
-                </div>
-
-                <h2 className="mt-2 text-xl font-bold tracking-tight text-white sm:text-2xl">
-                  Control Room
-                </h2>
-              </div>
-
-              <div className="flex items-center gap-3">
-                <span className="rounded-full border border-amber-400/20 bg-amber-400/[0.08] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-                  API Integration
-                </span>
-
-                <div className="hidden h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-slate-800 text-xs font-bold text-slate-300 sm:flex">
-                  CT
-                </div>
+        {/* Main content */}
+        <main className="flex min-w-0 flex-1 flex-col">
+          {/* Header */}
+          <header className="sticky top-0 z-20 flex min-h-16 items-center justify-between border-b border-border bg-surface px-5 sm:px-8">
+            <div className="flex min-w-0 items-center gap-3">
+              <img
+                src={logo}
+                alt=""
+                className="h-8 w-8 lg:hidden"
+              />
+              <div className="min-w-0">
+                <p className="truncate text-xs text-text-muted">
+                  Task Factory
+                  <span className="mx-2">/</span>
+                  <span className="font-medium text-text">
+                    {currentPage.label}
+                  </span>
+                </p>
+                <p className="hidden text-xs text-text-muted sm:block">
+                  Verified coding tasks, generated from real code.
+                </p>
               </div>
             </div>
 
-            {/* Mobile Navigation */}
-            <nav className="flex gap-2 overflow-x-auto border-t border-white/[0.05] px-5 py-3 lg:hidden">
-              {navigation.map((item) => (
-                <button
-                  key={item.id}
-                  onClick={() => setActivePage(item.id)}
-                  className={`shrink-0 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-                    activePage === item.id
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-white/[0.04] text-slate-400 hover:bg-white/[0.08]'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </nav>
+            <div className="hidden items-center gap-2 text-xs text-text-muted sm:flex">
+              <span className="rounded-full border border-border px-3 py-1.5">
+                pallets/click
+              </span>
+            </div>
           </header>
 
-          {/* Page Content */}
-          <div className="mx-auto w-full max-w-[1600px] px-5 py-8 sm:px-8 sm:py-10">
+          {/* Mobile navigation */}
+          <nav
+            aria-label="Main navigation"
+            className="flex gap-2 overflow-x-auto border-b border-border bg-surface px-4 py-3 lg:hidden"
+          >
+            {navigation.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActivePage(item.id)}
+                aria-current={activePage === item.id ? 'page' : undefined}
+                className={`shrink-0 rounded-lg px-4 py-2 text-sm font-medium transition-colors ${
+                  activePage === item.id
+                    ? 'bg-brand text-white'
+                    : 'bg-surface-muted text-text-muted hover:text-text'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
 
-            <div className="mb-8">
-              <p className="text-xs font-medium text-blue-400">
-                WORKSPACE / {currentPage.number}
-              </p>
-
-              <h3 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">
+          {/* Page content */}
+          <div className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-8 sm:py-8">
+            <div className="mb-7">
+              <h2 className="text-2xl font-bold tracking-tight text-text">
                 {currentPage.label}
-              </h3>
-
-              <p className="mt-2 text-sm text-slate-400">
+              </h2>
+              <p className="mt-2 text-sm text-text-muted">
                 {currentPage.description}
               </p>
             </div>
 
-            <div className="animate-in fade-in duration-300">
-              {renderPage()}
-            </div>
+            {renderPage()}
 
-            <footer className="mt-12 border-t border-white/[0.06] pt-5">
-              <p className="text-center text-[11px] text-slate-600">
-                INNODATA · CODING TASK FACTORY
-              </p>
+            <footer className="mt-12 border-t border-border py-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-text-muted">
+                <p>
+                  Task Factory · pallets/click · Harbor 0.25.0
+                </p>
+                <div className="flex items-center gap-4">
+                  <a
+                    href="https://github.com/Abhishekkumar071/innodata-coding-task-factory"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="hover:text-brand"
+                  >
+                    GitHub
+                  </a>
+                  <a
+                    href="https://github.com/Abhishekkumar071/innodata-coding-task-factory/blob/dev/docs/UI_DESIGN_BRIEF.md"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="hover:text-brand"
+                  >
+                    Documentation
+                  </a>
+                </div>
+              </div>
             </footer>
           </div>
         </main>
