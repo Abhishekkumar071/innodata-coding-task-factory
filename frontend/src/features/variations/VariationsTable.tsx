@@ -1,5 +1,5 @@
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { TaskSummary, TaskAxis } from '../../types/api'
 import { getTasks } from '../../services/api'
 
@@ -103,7 +103,8 @@ export default function VariationsTable({
   >('all')
   const [axisFilter, setAxisFilter] = useState<TaskAxis | 'all'>('all')
 
-  const loadTasks = useCallback(async () => {
+  // Used by the Refresh and Try again buttons.
+  const loadTasks = async () => {
     setIsLoading(true)
     setError(null)
 
@@ -119,11 +120,38 @@ export default function VariationsTable({
     } finally {
       setIsLoading(false)
     }
-  }, [])
+  }
 
+  // Initial task loading.
+  // State updates happen in promise callbacks, not directly in the effect.
   useEffect(() => {
-    void loadTasks()
-  }, [loadTasks])
+    let isActive = true
+
+    getTasks()
+      .then((data) => {
+        if (isActive) {
+          setTasks(data)
+        }
+      })
+      .catch((err: unknown) => {
+        if (isActive) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to load task data from the backend.',
+          )
+        }
+      })
+      .finally(() => {
+        if (isActive) {
+          setIsLoading(false)
+        }
+      })
+
+    return () => {
+      isActive = false
+    }
+  }, [])
 
   const totalAxes = new Set(tasks.map((task) => task.axis)).size
 

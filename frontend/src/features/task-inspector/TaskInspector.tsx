@@ -162,9 +162,12 @@ export default function TaskInspector({
   >('stage1')
 
   const [attemptNumber, setAttemptNumber] = useState(1)
-  const [logContent, setLogContent] = useState('')
-  const [logLoading, setLogLoading] = useState(false)
-  const [logError, setLogError] = useState<string | null>(null)
+
+  const [logResult, setLogResult] = useState<{
+    key: string
+    content: string
+    error: string | null
+  } | null>(null)
 
   const invalidStage1Attempt =
     logSource === 'stage1' &&
@@ -172,6 +175,26 @@ export default function TaskInspector({
       attemptNumber < 1 ||
       attemptNumber > 999)
 
+  const activeLogEvidence: TaskLogEvidence =
+    logSource === 'stage1'
+      ? `stage1_attempt_${attemptNumber}`
+      : logSource
+
+  const currentLogKey =
+    task?.task_id && activeTab === 'logs' && !invalidStage1Attempt
+      ? `${task.task_id}:${activeLogEvidence}`
+      : null
+
+  const logLoading =
+    currentLogKey !== null && logResult?.key !== currentLogKey
+
+  const logContent =
+    logResult?.key === currentLogKey ? logResult.content : ''
+
+  const logError =
+    logResult?.key === currentLogKey ? logResult.error : null
+
+  // Load task details
   useEffect(() => {
     const taskId = task?.task_id
 
@@ -180,7 +203,6 @@ export default function TaskInspector({
     }
 
     let isActive = true
-    setTaskError(null)
 
     getTask(taskId)
       .then((data) => {
@@ -199,23 +221,17 @@ export default function TaskInspector({
           })
         }
       })
-      .finally(() => {
-      if (isActive) {}
-      })
 
     return () => {
       isActive = false
     }
   }, [task?.task_id, retryCount])
 
+  // Load trial logs
   useEffect(() => {
     const taskId = task?.task_id
 
-    if (!taskId || activeTab !== 'logs') {
-      return
-    }
-
-    if (invalidStage1Attempt) {
+    if (!taskId || activeTab !== 'logs' || invalidStage1Attempt) {
       return
     }
 
@@ -224,30 +240,29 @@ export default function TaskInspector({
         ? `stage1_attempt_${attemptNumber}`
         : logSource
 
+    const requestKey = `${taskId}:${evidence}`
     let isActive = true
-
-    setLogLoading(true)
-    setLogContent('')
-    setLogError(null)
 
     getTaskLogs(taskId, evidence)
       .then((content) => {
         if (isActive) {
-          setLogContent(content)
+          setLogResult({
+            key: requestKey,
+            content,
+            error: null,
+          })
         }
       })
       .catch((error: unknown) => {
         if (isActive) {
-          setLogError(
-            error instanceof Error
-              ? error.message
-              : 'Failed to load trial logs.',
-          )
-        }
-      })
-      .finally(() => {
-        if (isActive) {
-          setLogLoading(false)
+          setLogResult({
+            key: requestKey,
+            content: '',
+            error:
+              error instanceof Error
+                ? error.message
+                : 'Failed to load trial logs.',
+          })
         }
       })
 
@@ -294,7 +309,10 @@ export default function TaskInspector({
           </p>
           <button
             type="button"
-            onClick={() => setRetryCount((count) => count + 1)}
+            onClick={() => {
+              setTaskError(null)
+              setRetryCount((count) => count + 1)
+            }}
             className="mt-4 rounded-lg bg-[var(--error)] px-4 py-2 text-sm font-medium text-white transition hover:opacity-90"
           >
             Try again
@@ -304,7 +322,6 @@ export default function TaskInspector({
     }
 
     return <LoadingState />
-
   }
 
   const data = loadedTask.data
