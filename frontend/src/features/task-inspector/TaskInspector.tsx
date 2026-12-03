@@ -4,11 +4,27 @@ import type {
   TaskInspector as TaskInspectorData,
   TaskSummary,
   ValidationMode,
+  ValidationOutcome,
 } from '../../types/api'
-import { getTask } from '../../services/api'
+import {
+  ApiRequestError,
+  getTask,
+  getTaskLogs,
+  validateTask,
+  exportTask,
+  type TaskLogEvidence,
+} from '../../services/api'
+import ReactMarkdown from 'react-markdown'
+import DiffViewer from 'react-diff-viewer-continued'
+import remarkGfm from 'remark-gfm'
 
 interface TaskInspectorProps {
   task: TaskSummary | null
+  tasks: TaskSummary[]
+  isLoading: boolean
+  error: string | null
+  onRefresh: () => void
+  onSelectTask: (task: TaskSummary) => void
 }
 
 type InspectorTab =
@@ -17,6 +33,7 @@ type InspectorTab =
   | 'solution'
   | 'tests'
   | 'validation'
+  | 'logs'
 
 interface LoadedTask {
   taskId: string
@@ -26,6 +43,7 @@ interface LoadedTask {
 interface TaskError {
   taskId: string
   message: string
+  statusCode: number | null
 }
 
 const tabs: { value: InspectorTab; label: string }[] = [
@@ -34,6 +52,7 @@ const tabs: { value: InspectorTab; label: string }[] = [
   { value: 'solution', label: 'Solution Patch' },
   { value: 'tests', label: 'Feature Tests' },
   { value: 'validation', label: 'Validation Results' },
+  { value: 'logs', label: 'Trial Logs' },
 ]
 
 const modeLabels: Record<ValidationMode, string> = {
@@ -44,24 +63,114 @@ const modeLabels: Record<ValidationMode, string> = {
   mutant: 'Mutant',
 }
 
-function getDifficultyStyle(difficulty: TaskSummary['difficulty']) {
-  switch (difficulty) {
-    case 'easy':
-      return 'border-emerald-400/20 bg-emerald-400/[0.08] text-emerald-300'
-    case 'medium':
-      return 'border-amber-400/20 bg-amber-400/[0.08] text-amber-300'
-    case 'hard':
-      return 'border-red-400/20 bg-red-400/[0.08] text-red-300'
+function formatStatus(status: string): string {
+  const labels: Record<string, string> = {
+    proposed: 'Proposed',
+    synthesized: 'Generated',
+    precheck_passed: 'Fast checks passed',
+    precheck_failed: 'Fast checks failed',
+    packaged: 'Packaged',
+    harbor_passed: 'Harbor validated',
+    harbor_failed: 'Harbor validation failed',
+    rejected: 'Rejected',
+  }
+
+  return labels[status] ?? status.replaceAll('_', ' ')
+}
+
+function getStatusStyle(status: string): string {
+  if (
+    ['precheck_passed', 'packaged', 'harbor_passed'].includes(status)
+  ) {
+    return 'bg-[var(--success-soft)] text-[var(--success)]'
+  }
+
+  if (
+    ['precheck_failed', 'harbor_failed', 'rejected'].includes(status)
+  ) {
+    return 'bg-[var(--error-soft)] text-[var(--error)]'
+  }
+
+  if (['proposed', 'synthesized'].includes(status)) {
+    return 'bg-[var(--running-soft)] text-[var(--running)]'
+  }
+
+  return 'bg-[var(--surface-muted)] text-[var(--text-muted)]'
+}
+
+
+
+type ParsedPatch = {
+  oldValue: string
+  newValue: string
+}
+
+function parseUnifiedPatch(patch: string): ParsedPatch | null {
+  if (!patch.trim()) return null
+
+  const lines = patch.split(/\r?\n/)
+
+  // Remove the empty item caused by a trailing newline.
+  if (lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+
+  // Avoid combining unrelated files into one diff.
+  const fileHeaders = lines.filter((line) =>
+    line.startsWith('diff --git '),
+  )
+  if (fileHeaders.length > 1) return null
+
+  const oldLines: string[] = []
+  const newLines: string[] = []
+
+  let insideHunk = false
+  let hasHunk = false
+  let hasChange = false
+
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      if (insideHunk) break
+      continue
+    }
+
+    if (line.startsWith('@@')) {
+      insideHunk = true
+      hasHunk = true
+      continue
+    }
+
+    if (!insideHunk) continue
+
+    if (line.startsWith('\\ No newline')) continue
+
+    if (line.startsWith('+')) {
+      newLines.push(line.slice(1))
+      hasChange = true
+    } else if (line.startsWith('-')) {
+      oldLines.push(line.slice(1))
+      hasChange = true
+    } else if (line.startsWith(' ')) {
+      const content = line.slice(1)
+      oldLines.push(content)
+      newLines.push(content)
+    } else {
+      return null
+    }
+  }
+
+  if (!hasHunk || !hasChange) return null
+
+  return {
+    oldValue: oldLines.join('\n'),
+    newValue: newLines.join('\n'),
   }
 }
 
-function formatReward(reward: number | null) {
-  return reward === null ? 'Pending' : `${(reward * 100).toFixed(0)}%`
-}
 
 function getTabContent(
   tab: InspectorTab,
-  data: TaskInspectorData
+  data: TaskInspectorData,
 ): string {
   switch (tab) {
     case 'toml':
@@ -73,42 +182,131 @@ function getTabContent(
     case 'tests':
       return data.feature_test_code
     case 'validation':
+    case 'logs':
       return ''
   }
 }
 
-export default function TaskInspector({ task }: TaskInspectorProps) {
+function InfoItem({
+  label,
+  value,
+}: {
+  label: string
+  value: string | number
+}) {
+  return (
+    <div className="min-w-0">
+      <p className="text-xs text-[var(--text-muted)]">{label}</p>
+      <p className="mt-1 break-words text-sm font-medium text-[var(--text)]">
+        {value}
+      </p>
+    </div>
+  )
+}
+
+function RewardValue({ value }: { value: number | null }) {
+  return (
+    <p className="mt-1 text-lg font-semibold text-[var(--text)]">
+      {value === null ? 'Pending' : value}
+    </p>
+  )
+}
+
+function LoadingState() {
+  return (
+    <div className="space-y-5 animate-pulse">
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6">
+        <div className="h-5 w-48 rounded bg-[var(--surface-muted)]" />
+        <div className="mt-3 h-3 w-64 rounded bg-[var(--surface-muted)]" />
+        <div className="mt-7 grid grid-cols-2 gap-6 sm:grid-cols-3">
+          {Array.from({ length: 6 }).map((_, index) => (
+            <div key={index}>
+              <div className="h-3 w-20 rounded bg-[var(--surface-muted)]" />
+              <div className="mt-2 h-4 w-28 rounded bg-[var(--surface-muted)]" />
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="h-64 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+    </div>
+  )
+}
+
+function TaskInspectorContent({ task }: { task: TaskSummary }) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('toml')
   const [loadedTask, setLoadedTask] = useState<LoadedTask | null>(null)
   const [taskError, setTaskError] = useState<TaskError | null>(null)
+  const [retryCount, setRetryCount] = useState(0)
 
+  const [isValidating, setIsValidating] = useState(false)
+  const [isExporting, setIsExporting] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionMessage, setActionMessage] = useState<string | null>(null)
+  const [validationResult, setValidationResult] =
+    useState<ValidationOutcome[] | null>(null)
+
+  const [logSource, setLogSource] = useState<
+    'stage1' | 'harbor_nop' | 'harbor_oracle'
+  >('stage1')
+
+  const [attemptNumber, setAttemptNumber] = useState(1)
+
+  const [logResult, setLogResult] = useState<{
+    key: string
+    content: string
+    error: string | null
+  } | null>(null)
+
+  const taskId = task.task_id
+
+  const invalidStage1Attempt =
+    logSource === 'stage1' &&
+    (!Number.isInteger(attemptNumber) ||
+      attemptNumber < 1 ||
+      attemptNumber > 999)
+
+  const activeLogEvidence: TaskLogEvidence =
+    logSource === 'stage1'
+      ? `stage1_attempt_${attemptNumber}`
+      : logSource
+
+  const currentLogKey =
+    activeTab === 'logs' && !invalidStage1Attempt
+      ? `${taskId}:${activeLogEvidence}`
+      : null
+
+  const logLoading =
+    currentLogKey !== null && logResult?.key !== currentLogKey
+
+  const logContent =
+    logResult?.key === currentLogKey ? logResult.content : ''
+
+  const logError =
+    logResult?.key === currentLogKey ? logResult.error : null
+
+  // Load task details
   useEffect(() => {
-    const taskId = task?.task_id
-
-    if (!taskId) {
-      return
-    }
-
     let isActive = true
 
     getTask(taskId)
       .then((data) => {
         if (isActive) {
-          setLoadedTask({
-            taskId,
-            data,
-          })
+          setLoadedTask({ taskId, data })
           setTaskError(null)
         }
       })
-      .catch((err: unknown) => {
+      .catch((error: unknown) => {
         if (isActive) {
           setTaskError({
             taskId,
             message:
-              err instanceof Error
-                ? err.message
-                : 'Unable to load task details from the backend.',
+              error instanceof Error
+                ? error.message
+                : 'Failed to load task details.',
+            statusCode:
+              error instanceof ApiRequestError
+                ? error.statusCode
+                : null,
           })
         }
       })
@@ -116,379 +314,950 @@ export default function TaskInspector({ task }: TaskInspectorProps) {
     return () => {
       isActive = false
     }
-  }, [task?.task_id])
+  }, [taskId, retryCount])
 
-  if (!task) {
-    return (
-      <section className="rounded-xl border border-slate-800 bg-slate-900 p-10 text-center">
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-blue-400/20 bg-blue-400/[0.08] text-xl font-bold text-blue-300">
-          T
-        </div>
+  // Load trial logs
+  useEffect(() => {
+    if (activeTab !== 'logs' || invalidStage1Attempt) {
+      return
+    }
 
-        <h2 className="mt-4 text-base font-semibold text-white">
-          No Task Selected
-        </h2>
+    const evidence: TaskLogEvidence =
+      logSource === 'stage1'
+        ? `stage1_attempt_${attemptNumber}`
+        : logSource
 
-        <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-slate-400">
-          Open the Variations page and select a task using its Inspect
-          button to view its files and validation details.
-        </p>
-      </section>
+    const requestKey = `${taskId}:${evidence}`
+    let isActive = true
+
+    getTaskLogs(taskId, evidence)
+      .then((content) => {
+        if (isActive) {
+          setLogResult({
+            key: requestKey,
+            content,
+            error: null,
+          })
+        }
+      })
+      .catch((error: unknown) => {
+        if (isActive) {
+          setLogResult({
+            key: requestKey,
+            content: '',
+            error:
+              error instanceof Error
+                ? error.message
+                : 'Failed to load trial logs.',
+          })
+        }
+      })
+
+    return () => {
+      isActive = false
+    }
+  }, [taskId, activeTab, logSource, attemptNumber, invalidStage1Attempt])
+
+  // Copy task ID
+  const handleCopyTaskId = async () => {
+    setActionError(null)
+    setActionMessage(null)
+
+    try {
+      await navigator.clipboard.writeText(taskId)
+      setActionMessage('Task ID copied.')
+    } catch {
+      setActionError('Unable to copy Task ID.')
+    }
+  }
+
+  // Export task package
+  const handleExportTask = async () => {
+    setIsExporting(true)
+    setActionError(null)
+    setActionMessage(null)
+
+    try {
+      const blob = await exportTask(taskId)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+
+      link.href = url
+      link.download =
+        blob.type === 'text/plain'
+          ? `task-${taskId}-mock-preview.txt`
+          : `task-${taskId}.zip`
+
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+
+      if (blob.type === 'text/plain') {
+        setActionMessage(
+          'Mock preview downloaded; this is not a real ZIP package.',
+        )
+      } else {
+        setActionMessage('Task ZIP downloaded.')
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : 'Unable to export task.',
+      )
+    } finally {
+      setIsExporting(false)
+    }
+  }
+
+  // Re-run validation
+  const handleRerunValidation = async () => {
+    const confirmed = window.confirm(
+      'Re-run Harbor validation for this task?',
     )
+
+    if (!confirmed) return
+
+    setIsValidating(true)
+    setActionError(null)
+    setActionMessage(null)
+    setValidationResult(null)
+
+    try {
+      const result = await validateTask(taskId)
+      setValidationResult(result)
+      setActiveTab('validation')
+
+      if (result.length === 0) {
+        setActionMessage(
+          'Validation request completed. No outcomes were returned.',
+        )
+      } else {
+        setActionMessage('Validation results received.')
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : 'Harbor validation failed.',
+      )
+    } finally {
+      setIsValidating(false)
+    }
   }
 
-  const isCurrentTaskLoaded = loadedTask?.taskId === task.task_id
-  const currentError =
-    taskError?.taskId === task.task_id ? taskError.message : null
+  if (loadedTask?.taskId !== taskId) {
+    const isNotPackaged404 =
+      taskError?.taskId === taskId &&
+      taskError.statusCode === 404 &&
+      ['proposed', 'synthesized', 'precheck_failed', 'rejected'].includes(
+        task.status,
+      )
 
-  if (!isCurrentTaskLoaded && !currentError) {
-    return (
-      <section className="rounded-xl border border-slate-800 bg-slate-900 p-10 text-center">
-        <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-slate-600 border-t-blue-400" />
+    if (isNotPackaged404) {
+      const hasFailedSandboxCheck = [
+        'precheck_failed',
+        'rejected',
+      ].includes(task.status)
 
-        <p className="mt-4 text-sm font-medium text-slate-300">
-          Loading task details...
-        </p>
+      return (
+        <div className="space-y-5">
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  Task details
+                </p>
 
-        <p className="mt-2 text-xs text-slate-500">
-          Fetching task {task.task_id} from the backend.
-        </p>
-      </section>
-    )
-  }
-
-  if (currentError) {
-    return (
-      <section className="rounded-xl border border-red-400/20 bg-slate-900 p-8 text-center">
-        <h2 className="text-base font-semibold text-red-300">
-          Unable to load task details
-        </h2>
-
-        <p className="mt-3 break-words text-sm text-slate-400">
-          {currentError}
-        </p>
-
-        <p className="mt-3 text-xs text-slate-500">
-          Task ID: {task.task_id}
-        </p>
-      </section>
-    )
-  }
-
-  if (!loadedTask || loadedTask.taskId !== task.task_id) {
-    return null
-  }
-
-  const data = loadedTask.data
-
-  const oracleValidation = data.validations.find(
-    (result) =>
-      result.mode === 'harbor_oracle' ||
-      result.mode === 'stage1_oracle'
-  )
-
-  const featureTestCount = data.fail_to_pass.length
-  const regressionTestCount = data.pass_to_pass.length
-  const validationCount = data.validations.length
-
-  return (
-    <section className="space-y-6">
-      {/* Selected Task Overview */}
-      <div className="relative overflow-hidden rounded-xl border border-slate-700/80 bg-gradient-to-br from-slate-900 via-slate-900 to-blue-950/40 p-5 sm:p-6">
-        <div className="absolute right-0 top-0 h-40 w-40 rounded-full bg-blue-500/5 blur-3xl" />
-
-        <div className="relative">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">
-                Currently Selected Task
-              </p>
-
-              <div className="mt-3 flex flex-wrap items-center gap-3">
-                <h2 className="font-mono text-2xl font-bold text-blue-400">
-                  {task.task_id}
+                <h2 className="mt-2 text-xl font-semibold text-[var(--text)]">
+                  {task.title}
                 </h2>
 
-                <span
-                  className={`rounded-md border px-2.5 py-1 text-xs font-semibold uppercase ${getDifficultyStyle(task.difficulty)}`}
-                >
-                  {task.difficulty}
-                </span>
-              </div>
-
-              <p className="mt-2 text-base font-medium text-slate-200">
-                {task.title}
-              </p>
-
-              <p className="mt-1 text-xs text-slate-500">
-                Axis: {task.axis}
-              </p>
-            </div>
-
-            <div className="flex h-14 w-14 items-center justify-center rounded-xl border border-blue-500/20 bg-blue-500/10">
-              <span className="text-xl font-bold text-blue-400">T</span>
-            </div>
-          </div>
-
-          <div className="mt-6 grid grid-cols-2 gap-3 border-t border-slate-700/70 pt-5 sm:grid-cols-4">
-            <div>
-              <p className="text-xs text-slate-500">Fail-to-Pass Tests</p>
-              <p className="mt-1 text-xl font-semibold text-white">
-                {featureTestCount}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Pass-to-Pass Tests</p>
-              <p className="mt-1 text-xl font-semibold text-white">
-                {regressionTestCount}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Validation Runs</p>
-              <p className="mt-1 text-xl font-semibold text-white">
-                {validationCount}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Oracle Reward</p>
-              <p className="mt-1 text-xl font-semibold text-green-400">
-                {formatReward(oracleValidation?.reward ?? null)}
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* File Tabs and Content */}
-      <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
-        <div className="flex gap-1 overflow-x-auto border-b border-slate-700/80 bg-slate-950/50 px-3 pt-3">
-          {tabs.map((tab, index) => (
-            <button
-              key={tab.value}
-              type="button"
-              onClick={() => setActiveTab(tab.value)}
-              className={`relative shrink-0 rounded-t-lg px-4 py-3 text-sm font-medium transition-all duration-200 ${
-                activeTab === tab.value
-                  ? 'border border-b-0 border-blue-500/30 bg-slate-900 text-blue-400'
-                  : 'border border-transparent text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
-              }`}
-            >
-              <span className="mr-2 text-[10px] text-slate-500">
-                0{index + 1}
-              </span>
-
-              {tab.label}
-
-              {activeTab === tab.value && (
-                <span className="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-blue-500" />
-              )}
-            </button>
-          ))}
-        </div>
-
-        {activeTab === 'validation' ? (
-          <div className="overflow-x-auto p-5">
-            <h3 className="mb-4 text-base font-semibold text-white">
-              Validation Results
-            </h3>
-
-            {data.validations.length === 0 ? (
-              <p className="rounded-lg border border-slate-800 bg-slate-950/50 p-5 text-sm text-slate-400">
-                No validation results are available for this task yet.
-              </p>
-            ) : (
-              <>
-                <table className="w-full min-w-[800px] text-left text-sm">
-                  <thead className="text-xs uppercase text-slate-400">
-                    <tr>
-                      <th className="px-3 py-3">Validation Mode</th>
-                      <th className="px-3 py-3">Reward</th>
-                      <th className="px-3 py-3">Feature Tests</th>
-                      <th className="px-3 py-3">Regression Tests</th>
-                      <th className="px-3 py-3">Duration</th>
-                    </tr>
-                  </thead>
-
-                  <tbody className="divide-y divide-slate-800">
-                    {data.validations.map((result, index) => (
-                      <tr key={`${result.mode}-${index}`}>
-                        <td className="px-3 py-4 text-slate-200">
-                          {modeLabels[result.mode]}
-                        </td>
-
-                        <td className="px-3 py-4 text-slate-300">
-                          {formatReward(result.reward)}
-                        </td>
-
-                        <td className="px-3 py-4 text-slate-300">
-                          {result.passed_feature}/{result.total_feature}
-                        </td>
-
-                        <td className="px-3 py-4 text-slate-300">
-                          {result.passed_regression}/{result.total_regression}
-                        </td>
-
-                        <td className="px-3 py-4 text-slate-300">
-                          {result.duration_sec.toFixed(2)}s
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                <div className="mt-6">
-                  <h4 className="mb-3 text-sm font-semibold text-white">
-                    Harbor Trial Log Paths
-                  </h4>
-
-                  <div className="space-y-3">
-                    {data.validations.map((result, index) => (
-                      <div
-                        key={`${result.mode}-log-${index}`}
-                        className="rounded-lg border border-slate-800 bg-slate-950/50 p-3"
-                      >
-                        <p className="text-xs font-medium text-slate-300">
-                          {modeLabels[result.mode]}
-                        </p>
-
-                        <p className="mt-2 break-all font-mono text-xs text-blue-300">
-                          {result.log_path}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <p className="mt-3 text-xs leading-5 text-slate-500">
-                    The current API response provides log paths but does not
-                    provide raw Harbor log contents.
-                  </p>
-                </div>
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="p-5">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-white">
-                  {tabs.find((tab) => tab.value === activeTab)?.label}
-                </h3>
-
-                <p className="mt-1 text-xs text-slate-500">
-                  Task Inspector / {activeTab}
+                <p className="mt-2 break-all font-mono text-xs text-[var(--text-muted)]">
+                  {taskId}
                 </p>
               </div>
 
-              <span className="rounded-md border border-slate-700 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-400">
-                {activeTab === 'toml'
-                  ? 'TOML'
-                  : activeTab === 'instructions'
-                    ? 'MARKDOWN'
-                    : 'PYTHON / DIFF'}
+              <span
+                className={`rounded-full px-3 py-1.5 text-xs font-medium ${getStatusStyle(task.status)}`}
+              >
+                {formatStatus(task.status)}
               </span>
             </div>
 
-            <div className="overflow-hidden rounded-xl border border-slate-700/80 bg-[#080e19]">
-              <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-                <div className="flex items-center gap-2">
-                  <span className="h-2.5 w-2.5 rounded-full bg-red-400/80" />
-                  <span className="h-2.5 w-2.5 rounded-full bg-amber-400/80" />
-                  <span className="h-2.5 w-2.5 rounded-full bg-green-400/80" />
+            <div className="my-5 border-t border-[var(--border)]" />
+
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3">
+              <InfoItem label="Axis" value={task.axis} />
+              <InfoItem label="Difficulty" value={task.difficulty} />
+              <InfoItem
+                label="Repair attempts"
+                value={task.repair_attempts}
+              />
+            </div>
+
+            {task.target_files.length > 0 && (
+              <div className="mt-5">
+                <p className="text-xs font-semibold text-[var(--text-muted)]">
+                  Target files
+                </p>
+
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {task.target_files.map((file) => (
+                    <span
+                      key={file}
+                      className="max-w-full break-all rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-1.5 font-mono text-xs text-[var(--text)]"
+                    >
+                      {file}
+                    </span>
+                  ))}
                 </div>
+              </div>
+            )}
+          </section>
 
-                <span className="font-mono text-[11px] text-slate-500">
-                  {activeTab === 'toml'
-                    ? 'task.toml'
-                    : activeTab === 'instructions'
-                      ? 'instruction.md'
-                      : activeTab === 'solution'
-                        ? 'solution.patch'
-                        : 'feature_tests.py'}
-                </span>
+          <section className="rounded-2xl border border-[var(--error)]/20 bg-[var(--error-soft)] p-5">
+            <h3 className="font-semibold text-[var(--error)]">
+              {hasFailedSandboxCheck
+                ? 'This task did not pass the sandbox check'
+                : 'Task package is not available yet'}
+            </h3>
 
-                <span className="text-[10px] uppercase tracking-wider text-slate-600">
-                  Read only
-                </span>
+            <p className="mt-2 text-sm text-[var(--text)]">
+              {hasFailedSandboxCheck
+                ? 'The task could not complete the sandbox validation. You can inspect the recorded attempt log to understand what happened.'
+                : 'This task does not have a packaged task detail available yet.'}
+            </p>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('logs')}
+              className="mt-4 rounded-lg bg-[var(--error)] px-4 py-2 text-sm font-medium text-white transition hover:opacity-90"
+            >
+              View sandbox log
+            </button>
+          </section>
+
+          {activeTab === 'logs' && (
+            <section className="space-y-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
+              <div>
+                <h3 className="font-semibold text-[var(--text)]">
+                  Sandbox attempt log
+                </h3>
+                <p className="mt-1 text-sm text-[var(--text-muted)]">
+                  Inspect the recorded Stage 1 attempt.
+                </p>
               </div>
 
-              <div className="flex overflow-x-auto">
-                <div className="select-none border-r border-slate-800 px-4 py-4 text-right font-mono text-xs leading-7 text-slate-600">
-                  {getTabContent(activeTab, data)
-                    .split('\n')
-                    .map((_, index) => (
-                      <div key={index}>{index + 1}</div>
-                    ))}
-                </div>
+              <div className="w-36">
+                <label
+                  htmlFor="fallback-attempt-number"
+                  className="mb-2 block text-xs font-medium text-[var(--text-muted)]"
+                >
+                  Attempt number
+                </label>
 
-                <pre className="max-h-[500px] min-w-0 flex-1 overflow-auto p-4 font-mono text-[13px] leading-7 text-slate-300">
-                  <code>{getTabContent(activeTab, data)}</code>
+                <input
+                  id="fallback-attempt-number"
+                  type="number"
+                  min={1}
+                  max={999}
+                  step={1}
+                  value={attemptNumber}
+                  onChange={(event) =>
+                    setAttemptNumber(
+                      event.target.value === ''
+                        ? 0
+                        : Number(event.target.value),
+                    )
+                  }
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--brand)]"
+                />
+              </div>
+
+              {invalidStage1Attempt ? (
+                <p className="rounded-lg bg-[var(--error-soft)] p-3 text-sm text-[var(--error)]">
+                  Enter a valid attempt number between 1 and 999.
+                </p>
+              ) : logLoading ? (
+                <p className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
+                  Loading sandbox log...
+                </p>
+              ) : logError ? (
+                <p className="rounded-xl bg-[var(--error-soft)] p-4 text-sm text-[var(--error)]">
+                  {logError}
+                </p>
+              ) : logContent ? (
+                <pre className="max-h-[600px] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-[#20252D] p-4 font-mono text-xs leading-6 text-gray-100">
+                  {logContent}
                 </pre>
+              ) : (
+                <p className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
+                  No log content is available for this attempt.
+                </p>
+              )}
+            </section>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('toml')}
+            className="text-sm font-medium text-[var(--brand)] hover:underline"
+          >
+            Back to task summary
+          </button>
+        </div>
+      )
+    }
+
+    if (taskError?.taskId === taskId) {
+      return (
+        <div className="rounded-2xl border border-[var(--error)]/20 bg-[var(--error-soft)] p-5">
+          <h3 className="font-semibold text-[var(--error)]">
+            Unable to load task details
+          </h3>
+          <p className="mt-2 text-sm text-[var(--text)]">
+            {taskError.message}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setTaskError(null)
+              setRetryCount((count) => count + 1)
+            }}
+            className="mt-4 rounded-lg bg-[var(--error)] px-4 py-2 text-sm font-medium text-white transition hover:opacity-90"
+          >
+            Try again
+          </button>
+        </div>
+      )
+    }
+
+    return <LoadingState />
+  }
+
+  const data = loadedTask.data
+  const displayedValidations = validationResult ?? data.validations
+
+  const hasMutantIds = displayedValidations.some(
+    (validation) => validation.mutant_id !== null,
+  )
+
+  const hasValidationLogs = displayedValidations.some(
+    (validation) => validation.log_path,
+  )
+
+  const acceptedCount =
+    validationResult?.filter((validation) => validation.accepted).length ?? 0
+
+  return (
+    <div className="space-y-5">
+      {/* Task Overview */}
+      <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+              Task details
+            </p>
+
+            <h2 className="mt-2 text-xl font-semibold text-[var(--text)]">
+              {task.title}
+            </h2>
+
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <p className="break-all font-mono text-xs text-[var(--text-muted)]">
+                {taskId}
+              </p>
+
+              <button
+                type="button"
+                onClick={handleCopyTaskId}
+                className="rounded-lg border border-[var(--border)] px-3 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-muted)]"
+              >
+                Copy ID
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-full bg-[var(--surface-muted)] px-3 py-1.5 text-xs font-medium capitalize text-[var(--text)]">
+              {task.difficulty}
+            </span>
+
+            <span
+              className={`rounded-full px-3 py-1.5 text-xs font-medium ${getStatusStyle(task.status)}`}
+            >
+              {formatStatus(task.status)}
+            </span>
+
+            <button
+              type="button"
+              onClick={handleExportTask}
+              disabled={isExporting}
+              className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isExporting ? 'Exporting...' : 'Download ZIP'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRerunValidation}
+              disabled={isValidating}
+              className="rounded-lg bg-[var(--brand)] px-3 py-2 text-sm font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isValidating ? 'Running...' : 'Re-run Harbor'}
+            </button>
+          </div>
+        </div>
+
+        {actionError && (
+          <p className="mt-4 rounded-lg bg-[var(--error-soft)] p-3 text-sm text-[var(--error)]">
+            {actionError}
+          </p>
+        )}
+
+        {actionMessage && (
+          <p className="mt-4 rounded-lg bg-[var(--success-soft)] p-3 text-sm text-[var(--success)]">
+            {actionMessage}
+          </p>
+        )}
+
+        {validationResult !== null && (
+          <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4">
+            <h3 className="font-semibold text-[var(--text)]">
+              Latest validation run
+            </h3>
+
+            {validationResult.length === 0 ? (
+              <p className="mt-2 text-sm text-[var(--text-muted)]">
+                The request completed, but no validation outcomes were returned.
+              </p>
+            ) : (
+              <div className="mt-3 flex flex-wrap gap-4 text-sm">
+                <p className="text-[var(--text)]">
+                  Total outcomes: <strong>{validationResult.length}</strong>
+                </p>
+                <p className="text-[var(--success)]">
+                  Accepted: <strong>{acceptedCount}</strong>
+                </p>
+                <p className="text-[var(--error)]">
+                  Not accepted:{' '}
+                  <strong>{validationResult.length - acceptedCount}</strong>
+                </p>
               </div>
+            )}
+          </div>
+        )}
+
+        <div className="my-5 border-t border-[var(--border)]" />
+
+        <div className="grid grid-cols-2 gap-x-5 gap-y-5 sm:grid-cols-3 lg:grid-cols-4">
+          <InfoItem label="Axis" value={task.axis} />
+          <InfoItem label="Repair attempts" value={task.repair_attempts} />
+          <InfoItem
+            label="Mutations killed"
+            value={`${task.mutation_killed}/${task.mutation_total}`}
+          />
+          <InfoItem label="Run ID" value={task.run_id || '—'} />
+        </div>
+
+        <div className="mt-6 grid grid-cols-2 gap-3">
+          <div className="rounded-xl bg-[var(--surface-muted)] p-4">
+            <p className="text-xs font-medium text-[var(--text-muted)]">
+              NOP reward
+            </p>
+            <RewardValue value={task.nop_reward} />
+          </div>
+          <div className="rounded-xl bg-[var(--surface-muted)] p-4">
+            <p className="text-xs font-medium text-[var(--text-muted)]">
+              Oracle reward
+            </p>
+            <RewardValue value={task.oracle_reward} />
+          </div>
+        </div>
+
+        {task.target_files.length > 0 && (
+          <div className="mt-5 border-t border-[var(--border)] pt-4">
+            <p className="text-xs font-semibold text-[var(--text-muted)]">
+              Target files
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {task.target_files.map((file) => (
+                <span
+                  key={file}
+                  className="max-w-full break-all rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-1.5 font-mono text-xs text-[var(--text)]"
+                >
+                  {file}
+                </span>
+              ))}
             </div>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Test Groups */}
-      <div className="grid gap-4 md:grid-cols-2">
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h3 className="mb-3 font-semibold text-white">
-            Fail-to-Pass Tests
+      {/* Inspector Content */}
+      <section className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+        <div className="border-b border-[var(--border)] p-3">
+          <div className="flex gap-1 overflow-x-auto">
+            {tabs.map((tab) => (
+              <button
+                key={tab.value}
+                type="button"
+                onClick={() => setActiveTab(tab.value)}
+                className={`shrink-0 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
+                  activeTab === tab.value
+                    ? 'bg-[var(--brand-soft)] text-[var(--brand)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="p-4 sm:p-5">
+          {activeTab === 'logs' ? (
+            <div className="space-y-5">
+              <div>
+                <h3 className="font-semibold text-[var(--text)]">
+                  Trial logs
+                </h3>
+                <p className="mt-1 text-sm text-[var(--text-muted)]">
+                  Inspect the evidence recorded during task validation.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-end gap-4">
+                <div className="min-w-[200px] flex-1">
+                  <label
+                    htmlFor="log-source"
+                    className="mb-2 block text-xs font-medium text-[var(--text-muted)]"
+                  >
+                    Evidence source
+                  </label>
+                  <select
+                    id="log-source"
+                    value={logSource}
+                    onChange={(event) =>
+                      setLogSource(
+                        event.target.value as
+                          | 'stage1'
+                          | 'harbor_nop'
+                          | 'harbor_oracle',
+                      )
+                    }
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--brand)]"
+                  >
+                    <option value="stage1">Stage 1 attempt</option>
+                    <option value="harbor_nop">Harbor NOP</option>
+                    <option value="harbor_oracle">Harbor Oracle</option>
+                  </select>
+                </div>
+
+                {logSource === 'stage1' && (
+                  <div className="w-36">
+                    <label
+                      htmlFor="attempt-number"
+                      className="mb-2 block text-xs font-medium text-[var(--text-muted)]"
+                    >
+                      Attempt number
+                    </label>
+                    <input
+                      id="attempt-number"
+                      type="number"
+                      min={1}
+                      max={999}
+                      step={1}
+                      value={attemptNumber}
+                      onChange={(event) =>
+                        setAttemptNumber(
+                          event.target.value === ''
+                            ? 0
+                            : Number(event.target.value),
+                        )
+                      }
+                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--brand)]"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {invalidStage1Attempt ? (
+                <p className="rounded-lg bg-[var(--error-soft)] p-3 text-sm text-[var(--error)]">
+                  Enter a valid Stage 1 attempt number between 1 and 999.
+                </p>
+              ) : logLoading ? (
+                <div className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
+                  Loading trial logs...
+                </div>
+              ) : logError ? (
+                <div className="rounded-xl border border-[var(--error)]/20 bg-[var(--error-soft)] p-4">
+                  <p className="text-sm text-[var(--error)]">{logError}</p>
+                </div>
+              ) : logContent ? (
+                <pre className="max-h-[650px] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4 font-mono text-xs leading-6 text-[var(--text)]">
+                  {logContent}
+                </pre>
+              ) : (
+                <p className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
+                  No log content is available for this evidence.
+                </p>
+              )}
+            </div>
+          ) : activeTab === 'validation' ? (
+            <div className="space-y-5">
+              <div>
+                <h3 className="font-semibold text-[var(--text)]">
+                  Validation results
+                </h3>
+                <p className="mt-1 text-sm text-[var(--text-muted)]">
+                  Review the recorded validation outcomes and rewards.
+                </p>
+              </div>
+
+              {displayedValidations.length === 0 ? (
+                <div className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
+                  No validation results are available for this task yet.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[var(--border)]">
+                  <table className="w-full min-w-[760px] text-left text-sm">
+                    <thead className="bg-[var(--surface-muted)] text-xs text-[var(--text-muted)]">
+                      <tr>
+                        <th className="px-3 py-3 font-semibold">Mode</th>
+                        <th className="px-3 py-3 font-semibold">Reward</th>
+                        <th className="px-3 py-3 font-semibold">Feature tests</th>
+                        <th className="px-3 py-3 font-semibold">Regression tests</th>
+                        <th className="px-3 py-3 font-semibold">Duration</th>
+                        <th className="px-3 py-3 font-semibold">Status</th>
+                        {hasMutantIds && (
+                          <th className="px-3 py-3 font-semibold">Mutant ID</th>
+                        )}
+                        <th className="px-3 py-3 font-semibold">Accepted</th>
+                      </tr>
+                    </thead>
+
+                    <tbody className="divide-y divide-[var(--border)]">
+                      {displayedValidations.map((validation, index) => (
+                        <tr
+                          key={`${validation.mode}-${validation.mutant_id ?? index}`}
+                          className="text-[var(--text)]"
+                        >
+                          <td className="px-3 py-3 font-medium">
+                            {modeLabels[validation.mode]}
+                          </td>
+                          <td className="px-3 py-3">
+                            {validation.reward ?? '—'}
+                          </td>
+                          <td className="px-3 py-3">
+                            {validation.passed_feature}/
+                            {validation.total_feature}
+                          </td>
+                          <td className="px-3 py-3">
+                            {validation.passed_regression}/
+                            {validation.total_regression}
+                          </td>
+                          <td className="px-3 py-3">
+                            {validation.duration_sec}s
+                          </td>
+                          <td className="px-3 py-3">
+                            {validation.status ?? 'Not reported'}
+                          </td>
+                          {hasMutantIds && (
+                            <td className="px-3 py-3 font-mono text-xs">
+                              {validation.mutant_id ?? '—'}
+                            </td>
+                          )}
+                          <td className="px-3 py-3">
+                            <span
+                              className={`inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${
+                                validation.accepted
+                                  ? 'bg-[var(--success-soft)] text-[var(--success)]'
+                                  : 'bg-[var(--error-soft)] text-[var(--error)]'
+                              }`}
+                            >
+                              {validation.accepted
+                                ? 'Accepted'
+                                : 'Not accepted'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {hasValidationLogs && (
+                <div>
+                  <h4 className="mb-3 text-sm font-semibold text-[var(--text)]">
+                    Validation log paths
+                  </h4>
+                  <div className="space-y-2">
+                    {displayedValidations
+                      .filter((validation) => validation.log_path)
+                      .map((validation, index) => (
+                        <div
+                          key={`${validation.mode}-log-${index}`}
+                          className="rounded-xl bg-[var(--surface-muted)] p-3"
+                        >
+                          <p className="text-xs font-medium text-[var(--text-muted)]">
+                            {modeLabels[validation.mode]}
+                          </p>
+                          <code className="mt-2 block break-all text-xs text-[var(--text)]">
+                            {validation.log_path}
+                          </code>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div>
+              <div className="mb-3">
+                <h3 className="font-semibold text-[var(--text)]">
+                  {tabs.find((tab) => tab.value === activeTab)?.label}
+                </h3>
+                <p className="mt-1 text-sm text-[var(--text-muted)]">
+                  Task content provided by the Task Factory.
+                </p>
+              </div>
+              {activeTab === 'instructions' ? (
+                <div className="prose prose-invert max-w-none text-sm">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    {data.instruction_md || 'No instructions available.'}
+                  </ReactMarkdown>
+                </div>
+              ) : activeTab === 'solution' ? (
+                (() => {
+                  const parsedPatch = parseUnifiedPatch(data.solution_patch)
+
+                  return parsedPatch ? (
+                    <div className="max-h-[650px] overflow-auto rounded-lg border border-slate-700">
+                      <DiffViewer
+                        oldValue={parsedPatch.oldValue}
+                        newValue={parsedPatch.newValue}
+                        splitView={true}
+                        showDiffOnly={false}
+                      />
+                    </div>
+                  ) : (
+                    <pre className="max-h-[650px] overflow-auto whitespace-pre-wrap break-words">
+                      {getTabContent(activeTab, data) || 'No content available.'}
+                    </pre>
+                  )
+                })()
+              ) : (
+                <pre className="max-h-[650px] overflow-auto whitespace-pre-wrap break-words">
+                  {getTabContent(activeTab, data) || 'No content available.'}
+                </pre>
+              )}
+
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Fail-to-Pass and Pass-to-Pass */}
+      <div className="grid gap-5 lg:grid-cols-2">
+        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
+          <h3 className="font-semibold text-[var(--text)]">
+            Fail-to-Pass tests
           </h3>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            Tests expected to fail before the solution and pass after it.
+          </p>
 
           {data.fail_to_pass.length === 0 ? (
-            <p className="text-xs text-slate-500">
-              No fail-to-pass tests provided.
+            <p className="mt-4 rounded-lg bg-[var(--surface-muted)] p-3 text-sm text-[var(--text-muted)]">
+              No Fail-to-Pass tests available.
             </p>
           ) : (
-            <ul className="space-y-2">
+            <ul className="mt-4 space-y-2">
               {data.fail_to_pass.map((test, index) => (
                 <li
                   key={`${test}-${index}`}
-                  className="break-all font-mono text-xs text-slate-400"
+                  className="break-all rounded-lg bg-[var(--surface-muted)] px-3 py-2 font-mono text-xs leading-5 text-[var(--text)]"
                 >
                   {test}
                 </li>
               ))}
             </ul>
           )}
-        </div>
+        </section>
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h3 className="mb-3 font-semibold text-white">
-            Pass-to-Pass Tests
+        <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
+          <h3 className="font-semibold text-[var(--text)]">
+            Pass-to-Pass tests
           </h3>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            Existing behavior that should continue to pass.
+          </p>
 
           {data.pass_to_pass.length === 0 ? (
-            <p className="text-xs text-slate-500">
-              No pass-to-pass tests provided.
+            <p className="mt-4 rounded-lg bg-[var(--surface-muted)] p-3 text-sm text-[var(--text-muted)]">
+              No Pass-to-Pass tests available.
             </p>
           ) : (
-            <ul className="space-y-2">
+            <ul className="mt-4 space-y-2">
               {data.pass_to_pass.map((test, index) => (
                 <li
                   key={`${test}-${index}`}
-                  className="break-all font-mono text-xs text-slate-400"
+                  className="break-all rounded-lg bg-[var(--surface-muted)] px-3 py-2 font-mono text-xs leading-5 text-[var(--text)]"
                 >
                   {test}
                 </li>
               ))}
             </ul>
           )}
-        </div>
+        </section>
       </div>
 
-      {/* Package Path */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-        <p className="text-sm text-slate-400">Package Path</p>
-
-        <p className="mt-2 break-all font-mono text-sm text-slate-300">
-          {data.package_path}
+      {/* Package Information */}
+      <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h3 className="font-semibold text-[var(--text)]">
+          Package information
+        </h3>
+        <p className="mt-1 text-xs text-[var(--text-muted)]">
+          Generated task package location.
         </p>
-      </div>
-    </section>
+        <p className="mt-3 break-all rounded-lg bg-[var(--surface-muted)] p-3 font-mono text-xs leading-5 text-[var(--text)]">
+          {data.package_path ?? 'No package available.'}
+        </p>
+      </section>
+    </div>
+  )
+}
+
+export default function TaskInspector({
+  task,
+  tasks,
+  isLoading,
+  error,
+  onRefresh,
+  onSelectTask,
+}: TaskInspectorProps) {
+  return (
+    <div className="grid min-w-0 gap-5 lg:grid-cols-[280px_minmax(0,1fr)]">
+      {/* Left: Task List */}
+      <aside className="h-fit overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] p-4">
+          <div>
+            <h2 className="font-semibold text-[var(--text)]">
+              Tasks
+            </h2>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              {tasks.length} tasks available
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={isLoading}
+            className="rounded-lg border border-[var(--border)] px-3 py-2 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] disabled:opacity-50"
+          >
+            {isLoading ? 'Loading...' : 'Refresh'}
+          </button>
+        </div>
+
+        {isLoading && tasks.length === 0 ? (
+          <div className="space-y-3 p-4">
+            {Array.from({ length: 3 }).map((_, index) => (
+              <div
+                key={index}
+                className="animate-pulse rounded-xl bg-[var(--surface-muted)] p-4"
+              >
+                <div className="h-3 w-2/3 rounded bg-[var(--border)]" />
+                <div className="mt-3 h-3 w-1/3 rounded bg-[var(--border)]" />
+              </div>
+            ))}
+          </div>
+        ) : error && tasks.length === 0 ? (
+          <div className="p-4">
+            <p className="text-sm text-[var(--error)]">{error}</p>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="mt-3 text-sm font-semibold text-[var(--brand)] hover:underline"
+            >
+              Try again
+            </button>
+          </div>
+        ) : tasks.length === 0 ? (
+          <p className="p-4 text-sm leading-6 text-[var(--text-muted)]">
+            No tasks are available yet. Tasks will appear here after a
+            pipeline run.
+          </p>
+        ) : (
+          <div className="max-h-[680px] space-y-2 overflow-y-auto p-3">
+            {tasks.map((item) => {
+              const isSelected = item.task_id === task?.task_id
+
+              return (
+                <button
+                  key={item.task_id}
+                  type="button"
+                  onClick={() => onSelectTask(item)}
+                  aria-pressed={isSelected}
+                  className={`w-full rounded-xl border p-3 text-left transition ${
+                    isSelected
+                      ? 'border-[var(--brand)] bg-[var(--brand-soft)]'
+                      : 'border-[var(--border)] hover:border-[var(--brand)]/50 hover:bg-[var(--surface-muted)]'
+                  }`}
+                >
+                  <p className="break-all font-mono text-[11px] text-[var(--text-muted)]">
+                    {item.task_id}
+                  </p>
+
+                  <p className="mt-2 line-clamp-2 text-sm font-semibold text-[var(--text)]">
+                    {item.title}
+                  </p>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <span className="rounded-md bg-[var(--surface-muted)] px-2 py-1 text-[11px] text-[var(--text-muted)]">
+                      {item.axis}
+                    </span>
+
+                    <span
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium ${getStatusStyle(item.status)}`}
+                    >
+                      {formatStatus(item.status)}
+                    </span>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </aside>
+
+      {/* Right: Selected Task Details */}
+      <main className="min-w-0">
+        {error && tasks.length > 0 && (
+          <p className="mb-4 rounded-xl bg-[var(--error-soft)] p-3 text-sm text-[var(--error)]">
+            Could not refresh the task list: {error}
+          </p>
+        )}
+
+        {task ? (
+          <TaskInspectorContent key={task.task_id} task={task} />
+        ) : (
+          <div className="flex min-h-[320px] items-center justify-center rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+            <div className="max-w-sm">
+              <h3 className="text-base font-semibold text-[var(--text)]">
+                No task selected
+              </h3>
+              <p className="mt-2 text-sm leading-6 text-[var(--text-muted)]">
+                Select a task from the list to view its details and
+                validation evidence.
+              </p>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
   )
 }

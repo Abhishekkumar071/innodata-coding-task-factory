@@ -59,8 +59,11 @@ Axis definitions (use the slug verbatim in the `axis` field):
   Adds a `CliRunner`/`Result` capability or a completion rule.
 
 Field requirements for each proposal:
-- `slug`: 2-6 lowercase words joined by hyphens describing the feature, e.g.
-  `envvar-prefix-map`. Unique across proposals.
+- `slug`: 2-6 words describing the feature, e.g. `envvar-prefix-map`. Only lowercase letters
+  `a-z`, digits `0-9` and single hyphens between words (regex `^[a-z0-9]+(-[a-z0-9]+)*$`); no
+  underscores, spaces, dots or leading/trailing hyphens; at most 55 characters. Unique across
+  proposals. (The factory turns it into the task id `click-NN-<slug>`, which must stay within
+  64 characters.)
 - `axis`: one slug from the plan above.
 - `title`: one line, imperative ("Add ...", "Support ...", "Allow ...").
 - `summary`: 2-4 sentences: what is new, why a click user wants it, how it behaves.

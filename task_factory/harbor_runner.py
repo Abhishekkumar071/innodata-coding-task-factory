@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import platform
 import re
 import shutil
@@ -270,6 +271,36 @@ def _write_cli_log(
     )
 
 
+def _harbor_trial_reward(trial_result: dict) -> tuple[float | None, str | None]:
+    """Strictly read ``verifier_result.rewards.reward`` from a Harbor trial ``result.json``.
+
+    Returns ``(reward, None)`` for a finite number, else ``(None, error)``. Missing or
+    non-dict ``verifier_result``/``rewards``, a missing/``null`` reward, booleans, non-numeric
+    values and non-finite numbers (``NaN`` would slip past a tolerance comparison) are errors.
+    """
+    verifier_result = trial_result.get("verifier_result")
+    if not isinstance(verifier_result, dict):
+        return None, (
+            "trial result.json 'verifier_result' is missing or not an object "
+            f"(got {type(verifier_result).__name__})"
+        )
+    rewards = verifier_result.get("rewards")
+    if not isinstance(rewards, dict) or "reward" not in rewards:
+        return None, "trial result.json 'verifier_result.rewards.reward' is missing"
+    raw = rewards["reward"]
+    if raw is None or isinstance(raw, bool):
+        return None, f"trial result.json 'verifier_result.rewards.reward' is invalid: {raw!r}"
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None, (
+            f"trial result.json 'verifier_result.rewards.reward' is not numeric: {str(raw)[:50]!r}"
+        )
+    if not math.isfinite(value):
+        return None, f"trial result.json 'verifier_result.rewards.reward' is not finite: {raw!r}"
+    return value, None
+
+
 def _list_len(path: Path) -> int:
     value = _read_json(path)
     return len(value) if isinstance(value, list) else 0
@@ -397,7 +428,9 @@ def run_single_harbor(
         trial_result = _read_json(trial_dir / "result.json")
         if not isinstance(trial_result, dict):
             errors.append("trial result.json missing or invalid")
-        elif trial_result.get("exception_info") is not None:
+        elif "exception_info" not in trial_result:
+            errors.append("trial result.json missing 'exception_info' field")
+        elif trial_result["exception_info"] is not None:
             errors.append(f"Harbor trial exception: {str(trial_result['exception_info'])[:500]}")
         else:
             exception_free = True
@@ -417,9 +450,10 @@ def run_single_harbor(
             if file_reward is None or abs(file_reward - summary.reward) > 1e-9:
                 errors.append(f"reward.txt ({file_reward}) != verifier_summary reward ({reward})")
             if isinstance(trial_result, dict):
-                rewards = (trial_result.get("verifier_result") or {}).get("rewards", {})
-                harbor_reward = rewards.get("reward") if isinstance(rewards, dict) else None
-                if harbor_reward is not None and abs(float(harbor_reward) - summary.reward) > 1e-9:
+                harbor_reward, reward_error = _harbor_trial_reward(trial_result)
+                if reward_error:
+                    errors.append(reward_error)
+                elif harbor_reward is not None and abs(harbor_reward - summary.reward) > 1e-9:
                     errors.append(f"Harbor reward ({harbor_reward}) != verifier_summary ({reward})")
 
     status = "ok" if summary is not None and summary.status == "ok" and not errors else "error"
@@ -638,7 +672,8 @@ def write_evidence_summary(result: RunResult) -> Path:
     lines += ["", "✓ = accepted per TASK_INTERFACE §3 (ADR-11); ✗ = not accepted.", ""]
     write_text_lf(evidence_root / "summary.md", "\n".join(lines))
 
-    environment = {
+    fallback_on = settings.llm_fallback_enabled
+    environment = {  # never include API keys or any field containing "key"
         "schema_version": 1,
         "generated_at": datetime.now(UTC).isoformat(),
         "platform": platform.platform(),
@@ -650,6 +685,9 @@ def write_evidence_summary(result: RunResult) -> Path:
         "llm_provider": settings.llm_provider,
         "llm_model": settings.llm_model,
         "llm_mode": settings.llm_mode,
+        "llm_fallback_enabled": fallback_on,
+        "llm_fallback_provider": settings.llm_fallback_provider if fallback_on else None,
+        "llm_fallback_model": settings.llm_fallback_model if fallback_on else None,
         "click_release_tag": settings.click_release_tag,
         "click_base_commit": settings.click_base_commit,
         "pytest_pin": settings.pytest_pin,

@@ -233,7 +233,7 @@ def cmd_mutate(args: argparse.Namespace) -> int:
     run_id = pipeline.new_run_id()
     with pipeline.RunLock(run_id):
         outcomes = tester.run_mutations(task_dir, run_id, max_mutants=args.max_mutants)
-    killed = sum(1 for o in outcomes if o.reward is not None and o.reward < 1.0)
+    killed = sum(1 for o in outcomes if o.accepted)
     _emit_json({"task_id": task_dir.name, "run_id": run_id, "killed": killed,
                 "total": len(outcomes), "outcomes": [o.model_dump(mode="json")
                                                      for o in outcomes]})

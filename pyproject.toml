@@ -14,7 +14,9 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
     "sqlalchemy>=2.0",
-    # Decision D1 (provisional): single LLM SDK.
+    # Decision D1 (final): Groq primary via plain httpx REST (no Groq SDK) +
+    # Gemini fallback via google-genai, the single LLM SDK.
+    "httpx>=0.27",
     "google-genai>=1.0",
 ]
 
@@ -22,7 +24,6 @@ dependencies = [
 dev = [
     "pytest>=8",
     "ruff>=0.5",
-    "httpx>=0.27",
 ]
 
 [project.scripts]
@@ -32,7 +33,7 @@ task-factory = "task_factory.cli:main"
 include = ["task_factory*", "backend*"]
 
 [tool.setuptools.package-data]
-task_factory = ["templates/harbor/*", "prompts/*"]
+task_factory = ["templates/harbor/*", "prompts/*", "prompts/fixtures/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

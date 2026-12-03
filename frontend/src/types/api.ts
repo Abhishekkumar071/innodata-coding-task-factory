@@ -1,4 +1,3 @@
-
 export type TaskAxis =
   | 'parameter-validation'
   | 'command-routing'
@@ -10,17 +9,30 @@ export type TaskDifficulty = 'easy' | 'medium' | 'hard'
 
 export type RunStatus = 'queued' | 'running' | 'completed' | 'failed'
 
+export type TaskStatus =
+  | 'proposed'
+  | 'rejected'
+  | 'synthesized'
+  | 'precheck_failed'
+  | 'precheck_passed'
+  | 'packaged'
+  | 'harbor_failed'
+  | 'harbor_passed'
+
 export type PipelineStage =
+  | 'run'
   | 'analyze'
+  | 'baseline'
   | 'ideate'
   | 'synthesize'
   | 'precheck'
+  | 'package'
   | 'harbor_nop'
   | 'harbor_oracle'
   | 'mutate'
 
 export interface CreateRunRequest {
-  repo: string
+  repo: 'pallets/click'
   base_commit: string
   count: number
   axes?: TaskAxis[]
@@ -39,22 +51,32 @@ export interface RunSummary {
   base_commit: string
   status: RunStatus
   tasks_generated: number
+  tasks_accepted: number
+  tasks_rejected: number
+  error: string | null
   created_at: string
   completed_at: string | null
 }
 
 export interface PipelineEvent {
+  seq: number
+  run_id: string
   stage: PipelineStage
-  task_id: string
+  task_id: string | null
+  level: 'info' | 'warn' | 'error'
   message: string
   timestamp: string
+  data: Record<string, unknown>
 }
 
 export interface TaskSummary {
   task_id: string
+  run_id: string
   axis: TaskAxis
   title: string
   difficulty: TaskDifficulty
+  target_files: string[]
+  status: TaskStatus
   repair_attempts: number
   nop_reward: number | null
   oracle_reward: number | null
@@ -79,6 +101,9 @@ export interface ValidationOutcome {
   total_regression: number
   duration_sec: number
   log_path: string
+  accepted: boolean
+  status: 'ok' | 'error' | null
+  mutant_id: string | null
 }
 
 export interface TaskInspector {
@@ -89,5 +114,5 @@ export interface TaskInspector {
   fail_to_pass: string[]
   pass_to_pass: string[]
   validations: ValidationOutcome[]
-  package_path: string
+  package_path: string | null
 }

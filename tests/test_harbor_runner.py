@@ -312,6 +312,128 @@ def test_invalid_summary_schema_is_an_error(sample_task_dir, fake_harbor):
 
 
 # --------------------------------------------------------------------------------------
+# PR #10 review findings: strict trial result.json parsing
+# --------------------------------------------------------------------------------------
+
+
+def _rewrite_trial_result(trial: Path, mutate: Callable[[dict], None]) -> None:
+    path = trial / "result.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mutate(data)
+    path.write_text(json.dumps(data), encoding="utf-8")  # json.dumps writes NaN for nan
+
+
+def _set_trial_reward(value: object) -> Callable[[Path], None]:
+    def mutate(trial: Path) -> None:
+        _rewrite_trial_result(trial, lambda d: d["verifier_result"]["rewards"].update(reward=value))
+
+    return mutate
+
+
+def _assert_rejected_with(mode: str, outcome: ValidationOutcome, needle: str) -> None:
+    assert outcome.accepted is False
+    assert outcome.status == "error"
+    errors = _outcome_json(mode)["errors"]
+    assert any(needle in e for e in errors), errors
+
+
+@pytest.mark.parametrize("mode", ["harbor_nop", "harbor_oracle"])
+def test_missing_exception_info_key_is_not_exception_free(sample_task_dir, fake_harbor, mode):
+    agent = hr.HARBOR_AGENT_FOR_MODE[mode]
+    fake_harbor.mutators[agent] = lambda t: _rewrite_trial_result(
+        t, lambda d: d.pop("exception_info")
+    )
+    (outcome,) = hr.validate_task(sample_task_dir, RUN_ID, modes=(mode,))
+    _assert_rejected_with(mode, outcome, "trial result.json missing 'exception_info' field")
+    assert outcome.reward is not None  # the verifier still ran; only Harbor metadata is broken
+
+
+@pytest.mark.parametrize(
+    ("mutate", "needle"),
+    [
+        (
+            lambda d: d.pop("verifier_result"),
+            "'verifier_result' is missing or not an object (got NoneType)",
+        ),
+        (
+            lambda d: d.update(verifier_result="bad"),
+            "'verifier_result' is missing or not an object (got str)",
+        ),
+        (
+            lambda d: d.update(verifier_result=[1.0]),
+            "'verifier_result' is missing or not an object (got list)",
+        ),
+        (
+            lambda d: d.update(verifier_result={}),
+            "'verifier_result.rewards.reward' is missing",
+        ),
+        (
+            lambda d: d.update(verifier_result={"rewards": "bad"}),
+            "'verifier_result.rewards.reward' is missing",
+        ),
+        (
+            lambda d: d.update(verifier_result={"rewards": {}}),
+            "'verifier_result.rewards.reward' is missing",
+        ),
+        (
+            lambda d: d.update(verifier_result={"rewards": {"reward": None}}),
+            "'verifier_result.rewards.reward' is invalid: None",
+        ),
+    ],
+    ids=[
+        "verifier-result-missing",
+        "verifier-result-str",
+        "verifier-result-list",
+        "rewards-missing",
+        "rewards-str",
+        "reward-key-missing",
+        "reward-null",
+    ],
+)
+def test_missing_or_malformed_verifier_result_is_an_error(
+    sample_task_dir, fake_harbor, mutate, needle
+):
+    fake_harbor.mutators["oracle"] = lambda t: _rewrite_trial_result(t, mutate)
+    (oracle,) = hr.validate_task(sample_task_dir, RUN_ID, modes=("harbor_oracle",))
+    _assert_rejected_with("harbor_oracle", oracle, needle)
+
+
+@pytest.mark.parametrize(
+    ("value", "needle"),
+    [
+        ("not-a-number", "is not numeric: 'not-a-number'"),
+        (True, "is invalid: True"),
+        (False, "is invalid: False"),
+        ({"x": 1}, "is not numeric"),
+        ([1.0], "is not numeric"),
+        (float("nan"), "is not finite"),
+        ("nan", "is not finite"),
+        (float("inf"), "is not finite"),
+        ("-Infinity", "is not finite"),
+    ],
+    ids=["str", "true", "false", "dict", "list", "nan", "nan-str", "inf", "neg-inf-str"],
+)
+def test_malformed_harbor_reward_never_raises(sample_task_dir, fake_harbor, value, needle):
+    fake_harbor.mutators["oracle"] = _set_trial_reward(value)
+    (oracle,) = hr.validate_task(sample_task_dir, RUN_ID, modes=("harbor_oracle",))
+    _assert_rejected_with("harbor_oracle", oracle, needle)
+
+
+@pytest.mark.parametrize("value", [1, "1.0", 1.0])
+def test_numeric_harbor_reward_variants_are_accepted(sample_task_dir, fake_harbor, value):
+    fake_harbor.mutators["oracle"] = _set_trial_reward(value)
+    (oracle,) = hr.validate_task(sample_task_dir, RUN_ID, modes=("harbor_oracle",))
+    assert oracle.accepted is True and oracle.status == "ok"
+    assert _outcome_json("harbor_oracle")["errors"] == []
+
+
+def test_harbor_reward_mismatch_is_still_detected(sample_task_dir, fake_harbor):
+    fake_harbor.mutators["oracle"] = _set_trial_reward(0.5)
+    (oracle,) = hr.validate_task(sample_task_dir, RUN_ID, modes=("harbor_oracle",))
+    _assert_rejected_with("harbor_oracle", oracle, "Harbor reward (0.5) != verifier_summary (1.0)")
+
+
+# --------------------------------------------------------------------------------------
 # Harbor CLI availability and input validation
 # --------------------------------------------------------------------------------------
 
@@ -635,8 +757,30 @@ def test_write_evidence_summary(monkeypatch):
     assert env["factory_git_sha"] == "a" * 40
     assert env["click_base_commit"] == PINNED_BASE_COMMIT and env["click_release_tag"] == "8.5.1"
     assert env["sandbox_image"] == "click-sandbox:cf19179e8e2f"
-    assert env["llm_provider"] == "google-genai"
+    assert (env["llm_provider"], env["llm_model"]) == ("groq", "llama-3.3-70b-versatile")
+    assert env["llm_fallback_enabled"] is False
+    assert env["llm_fallback_provider"] is None and env["llm_fallback_model"] is None
     assert not any("key" in k.lower() for k in env)
+
+
+def test_environment_json_reports_enabled_fallback_without_keys(monkeypatch):
+    primary, fallback = "gsk-TEST-PRIMARY-0001", "AIza-TEST-FALLBACK-0002"
+    monkeypatch.setenv("LLM_API_KEY", primary)
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "true")
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", fallback)
+    get_settings.cache_clear()
+    monkeypatch.setattr(hr, "_probe", lambda cmd: None)
+
+    hr.write_evidence_summary(_run_result())
+    root = get_settings().artifacts_dir / "validation_evidence"
+    env = json.loads((root / "environment.json").read_text(encoding="utf-8"))
+    assert env["llm_fallback_enabled"] is True
+    assert env["llm_fallback_provider"] == "google-genai"
+    assert env["llm_fallback_model"] == "gemini-2.5-flash"
+    assert not any("key" in k.lower() for k in env)
+    for name in ("summary.json", "summary.md", "environment.json"):
+        data = (root / name).read_text(encoding="utf-8")
+        assert primary not in data and fallback not in data, name
 
 
 def test_write_evidence_summary_tolerates_missing_tools(fake_harbor):

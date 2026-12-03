@@ -76,26 +76,34 @@ except ImportError:
 '''
 
 BASE_CHANGES = """\
-Version 1.0.0
--------------
+## Version 1.0.0
 
 Released 2024-01-01
 
--   Initial release. :issue:`1`
--   Add ``Context.meta``.
+- Initial release. {issue}`1`
+- Add {attr}`Context.meta`. {pr}`2`
 """
 
 UPSTREAM_CHANGES = """\
-Version 1.1.0
--------------
+## Version 1.1.0
 
 Unreleased
 
--   Add ``show_envvar_prefix`` option to commands. This
-    lets help output display the prefix. :issue:`42` :pr:`43`
--   Fix crash when parent is None. :issue:`44`
+- Add `show_envvar_prefix` option to commands. This
+  lets help output display the prefix. {issue}`42` {pr}`43`
+- Fix crash when parent is None. {issue}`44`
 
 """ + BASE_CHANGES
+
+SNAPSHOT_CHANGES = """\
+## Version 1.2.0
+
+Unreleased
+
+- {meth}`CliRunner.invoke` accepts a new `context_settings` argument. {issue}`2110` {pr}`3896`
+- Add {attr}`Parameter.spec`. {pr}`3877` {ghsa}`abcd-1234` {user}`someone` {cve}`2026-1`
+
+""" + UPSTREAM_CHANGES
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -124,11 +132,11 @@ def upstream(tmp_path: Path) -> SimpleNamespace:
     write(repo / "tests/test_basic.py", "def test_x():\n    pass\n")
     write(repo / "tests/conftest.py", "")
     write(repo / "tests/helpers/test_nested.py", "def test_y():\n    pass\n")
-    write(repo / "CHANGES.rst", BASE_CHANGES)
+    write(repo / "CHANGES.md", BASE_CHANGES)
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "base")
     base = git(repo, "rev-parse", "HEAD")
-    write(repo / "CHANGES.rst", UPSTREAM_CHANGES)
+    write(repo / "CHANGES.md", UPSTREAM_CHANGES)
     git(repo, "commit", "-q", "-am", "upstream")
     return SimpleNamespace(repo=repo, base=base, newer=git(repo, "rev-parse", "HEAD"),
                            cache=tmp_path / "cache")
@@ -137,7 +145,7 @@ def upstream(tmp_path: Path) -> SimpleNamespace:
 @pytest.fixture()
 def settings(monkeypatch, upstream) -> SimpleNamespace:
     cfg = SimpleNamespace(click_base_commit=upstream.base, click_repo_url=str(upstream.repo),
-                          cache_dir=upstream.cache)
+                          cache_dir=upstream.cache, upstream_changes_path=None)
     monkeypatch.setattr(repo_analyzer, "get_settings", lambda: cfg)
     return cfg
 
@@ -250,9 +258,10 @@ def test_analyze_repo_never_executes_repository_code(mirror, upstream, monkeypat
 
 
 def test_analyze_repo_upstream_features_are_only_newer_entries(mirror, upstream):
+    """Mirror fallback (no snapshot configured) reads CHANGES.md at origin/HEAD."""
     feats = analyze_repo(mirror, upstream.base).upstream_features
     assert feats == [
-        "Add ``show_envvar_prefix`` option to commands. This lets help output display the prefix.",
+        "Add `show_envvar_prefix` option to commands. This lets help output display the prefix.",
         "Fix crash when parent is None.",
     ]
 
@@ -261,11 +270,74 @@ def test_upstream_index_is_cached_and_pinned_per_base(mirror, upstream):
     analyze_repo(mirror, upstream.base)
     cache_file = upstream.cache / "upstream_features" / f"{upstream.base}.json"
     data = json.loads(cache_file.read_text(encoding="utf-8"))
-    assert data["upstream_sha"] == upstream.newer
+    assert (data["source"], data["source_id"]) == ("mirror", upstream.newer)
     assert b"\r" not in cache_file.read_bytes()
     data["features"] = ["pinned entry"]
     cache_file.write_text(json.dumps(data), encoding="utf-8")
     assert analyze_repo(mirror, upstream.base).upstream_features == ["pinned entry"]
+
+
+def test_upstream_snapshot_path_is_preferred_over_mirror(mirror, upstream, settings, tmp_path):
+    snapshot = tmp_path / "artifacts" / "upstream" / "CHANGES.md"
+    write(snapshot, SNAPSHOT_CHANGES)
+    settings.upstream_changes_path = snapshot
+    feats = analyze_repo(mirror, upstream.base).upstream_features
+    assert feats == [
+        "`CliRunner.invoke` accepts a new `context_settings` argument.",
+        "Add `Parameter.spec`.",
+        "Add `show_envvar_prefix` option to commands. This lets help output display the prefix.",
+        "Fix crash when parent is None.",
+    ]
+    data = json.loads((upstream.cache / "upstream_features" / f"{upstream.base}.json")
+                      .read_text(encoding="utf-8"))
+    assert data["source"] == "snapshot" and len(data["source_id"]) == 64
+
+
+def test_upstream_snapshot_works_without_any_upstream_ref(mirror, upstream, settings, tmp_path):
+    git(mirror, "remote", "remove", "origin")
+    snapshot = tmp_path / "CHANGES.md"
+    write(snapshot, SNAPSHOT_CHANGES)
+    settings.upstream_changes_path = str(snapshot)
+    assert len(analyze_repo(mirror, upstream.base).upstream_features) == 4
+
+
+def test_changed_snapshot_invalidates_cache(mirror, upstream, settings, tmp_path):
+    snapshot = tmp_path / "CHANGES.md"
+    write(snapshot, SNAPSHOT_CHANGES)
+    settings.upstream_changes_path = snapshot
+    assert len(analyze_repo(mirror, upstream.base).upstream_features) == 4
+    write(snapshot, "## Version 9\n\n- Add `brand_new` flag.\n\n" + BASE_CHANGES)
+    assert analyze_repo(mirror, upstream.base).upstream_features == ["Add `brand_new` flag."]
+
+
+def test_mirror_cache_is_not_reused_for_snapshot_source(mirror, upstream, settings, tmp_path):
+    assert len(analyze_repo(mirror, upstream.base).upstream_features) == 2  # mirror source
+    snapshot = tmp_path / "CHANGES.md"
+    write(snapshot, SNAPSHOT_CHANGES)
+    settings.upstream_changes_path = snapshot
+    assert len(analyze_repo(mirror, upstream.base).upstream_features) == 4
+
+
+def test_missing_snapshot_file_falls_back_to_mirror(mirror, upstream, settings, tmp_path):
+    settings.upstream_changes_path = tmp_path / "nope" / "CHANGES.md"
+    assert len(analyze_repo(mirror, upstream.base).upstream_features) == 2
+
+
+def test_settings_without_upstream_field_fall_back_to_mirror(mirror, upstream, monkeypatch):
+    legacy = SimpleNamespace(cache_dir=upstream.cache)  # no upstream_changes_path attribute
+    monkeypatch.setattr(repo_analyzer, "get_settings", lambda: legacy)
+    assert len(analyze_repo(mirror, upstream.base).upstream_features) == 2
+
+
+def test_real_committed_snapshot_parses_with_names_kept():
+    """The committed artifacts/upstream/CHANGES.md parses and keeps role-wrapped API names."""
+    path = Path(__file__).resolve().parents[1] / "artifacts" / "upstream" / "CHANGES.md"
+    entries = parse_changelog_entries(path.read_text(encoding="utf-8"))
+    assert len(entries) > 100
+    joined = "\n".join(entries)
+    assert "{pr}" not in joined and "{issue}" not in joined
+    assert "`Parameter.spec`" in joined
+    assert any("context_settings" in e for e in entries)
 
 
 def test_invalid_upstream_cache_is_recomputed(mirror, upstream):
@@ -369,5 +441,26 @@ def test_parse_changelog_entries_handles_bullets_and_continuations():
     ]
 
 
-def test_parse_changelog_entries_ignores_heading_underlines():
+def test_parse_changelog_entries_ignores_headings():
     assert parse_changelog_entries("Version 1\n---------\n") == []
+    assert parse_changelog_entries("## Version 8.6.0\n\nUnreleased\n") == []
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("- Drop X. {pr}`3920` {pr}`3921`", "Drop X."),
+    ("- Fix y. {issue}`2110` {ghsa}`ab-cd` {user}`me` {cve}`2026-1`", "Fix y."),
+    ("- Add {attr}`Parameter.spec`.", "Add `Parameter.spec`."),
+    ("- Move {meth}`get_help_spec` to {class}`Parameter`.",
+     "Move `get_help_spec` to `Parameter`."),
+    ("- Use {func}`~click.echo`.", "Use `click.echo`."),
+    ("- RST :class:`Option` and :pr:`5`.", "RST `Option` and ."),
+    ("- Python :py:meth:`Context.invoke` works.", "Python `Context.invoke` works."),
+    ("- Plain `code` stays.", "Plain `code` stays."),
+])
+def test_parse_changelog_entries_myst_and_rst_roles(raw, expected):
+    assert parse_changelog_entries(raw) == [expected]
+
+
+def test_parse_changelog_entries_joins_markdown_continuations():
+    text = "- First line\n  second line {pr}`1`\n- Next\n\n## Version 1\n- Third\n"
+    assert parse_changelog_entries(text) == ["First line second line", "Next", "Third"]

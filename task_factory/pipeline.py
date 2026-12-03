@@ -18,6 +18,7 @@ Run state lives in ``<ARTIFACTS_DIR>/runs/<run_id>/``:
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import json
 import logging
@@ -25,6 +26,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -232,23 +234,97 @@ class EventSink:
 # --------------------------------------------------------------------------------------
 
 
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_STILL_ACTIVE = 259
+_WIN_ERROR_ACCESS_DENIED = 5
+_UNREADABLE_LOCK_GRACE_SEC = 5.0
+
+
 def lock_path() -> Path:
     return Path(get_settings().cache_dir) / LOCK_FILENAME
 
 
+def _is_pid_alive(pid: Any) -> bool:
+    """Return True when ``pid`` belongs to a running process (Windows & POSIX safe)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        # Never call os.kill(pid, 0) on Windows: CPython maps signal 0 to TerminateProcess.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == _WIN_ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return ctypes.get_last_error() == _WIN_ERROR_ACCESS_DENIED
+            return exit_code.value == _WIN_STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _remove_stale_lock(path: Path, expected_sig: tuple[int, int]) -> None:
+    """Unlink ``path`` only if its inode/mtime matches what we inspected."""
+    try:
+        cur = path.stat()
+    except OSError:
+        return
+    if (cur.st_ino, cur.st_mtime_ns) == expected_sig:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def active_lock() -> dict | None:
-    """Contents of the run lock if a run is active, else ``None``."""
+    """Contents of the run lock if a live run holds it, else ``None`` (cleans stale locks)."""
     path = lock_path()
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"run_id": None, "pid": None}
     if not path.is_file():
         return None
+    sig = (stat.st_ino, stat.st_mtime_ns)
+    age = max(0.0, time.time() - stat.st_mtime)
+
+    def _stale_if_aged(reason: str, fallback: dict | None) -> dict | None:
+        if age >= _UNREADABLE_LOCK_GRACE_SEC:
+            logger.warning("removing %s stale run lock %s", reason, path)
+            _remove_stale_lock(path, sig)
+            return None
+        return fallback
+
     try:
-        return _read_json(path)
+        info = _read_json(path)
     except (OSError, ValueError):
-        return {"run_id": None, "pid": None}
+        return _stale_if_aged("unreadable", {"run_id": None, "pid": None})
+    if not isinstance(info, dict):
+        return _stale_if_aged("malformed", {"run_id": None, "pid": None})
+    pid = info.get("pid")
+    if pid is None:
+        return _stale_if_aged("pid-less", info)
+    if not _is_pid_alive(pid):
+        logger.warning("removing stale run lock %s (run_id=%s, dead pid=%s)",
+                       path, info.get("run_id"), pid)
+        _remove_stale_lock(path, sig)
+        return None
+    return info
 
 
 class RunLock:
-    """Exclusive lock file; raises ``RunConflict`` if another run holds it."""
+    """Exclusive lock file; raises ``RunConflict`` if another live run holds it."""
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
@@ -257,14 +333,19 @@ class RunLock:
 
     def acquire(self) -> RunLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            info = active_lock() or {}
-            raise RunConflict(
-                f"another run is active ({info.get('run_id')}, pid {info.get('pid')}); "
-                f"if no run is active, delete {self.path}"
-            ) from None
+        for attempt in range(2):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                info = active_lock()
+                if info is None and attempt == 0:
+                    continue  # stale lock was cleared; retry exclusive open once
+                details = info or {}
+                raise RunConflict(
+                    f"another run is active ({details.get('run_id')}, pid {details.get('pid')}); "
+                    f"if no run is active, delete {self.path}"
+                ) from None
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"run_id": self.run_id, "pid": os.getpid(),
                        "started_at": _now().isoformat()}, fh)
@@ -513,14 +594,19 @@ def _execute(cfg: RunConfig, run_id: str, run_dir: Path, out_dir: Path, sink: Ev
 
     # 2. Baseline -----------------------------------------------------------------------
     baseline_file = run_dir / "baseline.json"
+    evidence_baseline = Path(get_settings().artifacts_dir) / "validation_evidence" / "baseline.json"
     if resume and baseline_file.is_file():
         baseline = BaselineResult.model_validate(_read_json(baseline_file))
+        if not evidence_baseline.is_file():
+            _write_json(evidence_baseline, baseline.model_dump(mode="json"))
         sink.emit("baseline", "baseline reused from checkpoint",
                   data={"pass_to_pass": len(baseline.pass_to_pass)})
     else:
         sink.emit("baseline", "running the clean suite 3x in the sandbox")
         baseline = sandbox_precheck.collect_baseline(Path(mirror), cfg.base_commit, runs=3)
-        _write_json(baseline_file, baseline.model_dump(mode="json"))
+        payload = baseline.model_dump(mode="json")
+        _write_json(baseline_file, payload)
+        _write_json(evidence_baseline, payload)
         sink.emit("baseline", "baseline collected",
                   data={"pass_to_pass": len(baseline.pass_to_pass),
                         "excluded": len(baseline.excluded),
@@ -781,7 +867,7 @@ def _mutate(state: _RunState, record: TaskRecord) -> TaskRecord:
         state.sink.emit("mutate", f"mutation testing failed: {type(exc).__name__}",
                         task_id=record.task_id, level="error", data={"error": str(exc)[:1000]})
         return record
-    killed = sum(1 for m in mutants if m.reward is not None and m.reward < 1.0)
+    killed = sum(1 for m in mutants if m.accepted)
     record = record.model_copy(update={"validations": [*record.validations, *mutants]})
     save_state(state.run_dir, record)
     state.sink.emit("mutate", f"{killed}/{len(mutants)} mutants killed", task_id=record.task_id,
@@ -818,6 +904,22 @@ def validate_one(task_dir: Path, *, run_id: str,
             sink.emit(o.mode, f"reward {o.reward} ({'accepted' if o.accepted else 'not accepted'})",
                       task_id=task_id, level="info" if o.accepted else "error",
                       data={"reward": o.reward, "accepted": o.accepted, "status": o.status})
+    return outcomes
+
+
+def mutate_one(task_dir: Path, *, run_id: str, max_mutants: int = 3,
+               sink: EventSink | None = None) -> list[ValidationOutcome]:
+    """Run mutation testing on one validated package (used by CLI and backend)."""
+    task_dir = Path(task_dir)
+    task_id = require_task_id(task_dir.name)
+    importlib.import_module("task_factory.harbor_writer").validate_package(task_dir)
+    outcomes = _dep("mutation_tester").run_mutations(
+        task_dir, require_run_id(run_id), max_mutants=max_mutants,
+    )
+    if sink:
+        killed = sum(1 for o in outcomes if o.accepted)
+        sink.emit("mutate", f"{killed}/{len(outcomes)} mutants killed",
+                  task_id=task_id, data={"killed": killed, "total": len(outcomes)})
     return outcomes
 
 
@@ -888,6 +990,7 @@ __all__ = [
     "load_run_records",
     "load_state",
     "missing_dependencies",
+    "mutate_one",
     "new_run_id",
     "read_events",
     "require_run_id",
