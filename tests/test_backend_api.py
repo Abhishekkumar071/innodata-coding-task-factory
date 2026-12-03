@@ -6,6 +6,7 @@ import io
 import json
 import threading
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,13 @@ from backend.service import RunService
 from task_factory import pipeline
 from task_factory.config import PINNED_BASE_COMMIT
 from task_factory.harbor_writer import write_task_package
-from task_factory.schemas import SynthesizedTask, TaskStatus, ValidationOutcome
+from task_factory.schemas import (
+    PrecheckResult,
+    RunEvent,
+    SynthesizedTask,
+    TaskStatus,
+    ValidationOutcome,
+)
 
 TASK_ID = "click-00-manual-sample"
 SEED_RUN = "run_20261129_090000"
@@ -405,3 +412,282 @@ def test_mutate_endpoint_maps_missing_mutation_tester_to_500(
     resp = seeded.post(f"/api/tasks/{TASK_ID}/mutate")
     assert resp.status_code == 500
     assert resp.json()["error"]["type"] == "DependencyUnavailable"
+
+
+# --------------------------------------------------------------------------------------
+# v2.1 backend completion: unpackaged task detail, summary fields, status sync,
+# fresh-clone evidence, Stage 1 precheck fallback, live mutate sync, error paths
+# --------------------------------------------------------------------------------------
+
+FAILED_RUN = "run_20261129_100000"
+FAILED_ID = "click-02-failed-sample"
+REJECTED_ID = "click-03-rejected-sample"
+FAILED_REASON = "click-02-failed-sample: no candidate passed Stage 1 after 4 generation(s)"
+
+
+def _precheck(task_id: str, attempt: int, **fields: object) -> str:
+    data = {"task_id": task_id, "attempt": attempt, "patch_applies": True, "fail_to_pass": [],
+            "base_feature_failed": True, "oracle_passed": False, "full_suite": False,
+            "error_summary": "", "duration_sec": 2.5}
+    data.update(fields)
+    return PrecheckResult.model_validate(data).model_dump_json(indent=2)
+
+
+def seed_unpackaged(run_id: str, task: SynthesizedTask, task_id: str, status: TaskStatus,
+                    reason: str, *, synthesized: bool = False) -> Path:
+    """A task that never got a Harbor package: state.json, blueprint, Stage 1 attempts."""
+    run_dir = pipeline.run_dir_for(run_id)
+    bp = task.blueprint.model_copy(update={"task_id": task_id, "title": f"Title of {task_id}"})
+    pipeline.save_state(run_dir, pipeline._record(run_id, bp, status, reject_reason=reason,
+                                                  repair_attempts=3))
+    task_dir = run_dir / "tasks" / task_id
+    (task_dir / "blueprint.json").write_text(bp.model_dump_json(), encoding="utf-8")
+    if synthesized:
+        synth = task.model_copy(update={"blueprint": bp})
+        (task_dir / "synthesized.json").write_text(synth.model_dump_json(), encoding="utf-8")
+    a1 = task_dir / "attempts" / "a1"
+    (a1 / "tests_payload").mkdir(parents=True)
+    (a1 / "precheck.json").write_text(
+        _precheck(task_id, 1, error_summary="oracle: 4/5 feature tests passed"), encoding="utf-8")
+    (a1 / "solution.patch").write_text(task.solution_patch, encoding="utf-8")
+    (a1 / "tests_payload" / "test_feature_failed.py").write_text(
+        "def test_x():\n    assert False\n", encoding="utf-8")
+    (a1 / "tests_payload" / "fail_to_pass.json").write_text(
+        json.dumps(["tests/test_feature_failed.py::test_x"]), encoding="utf-8")
+    a2 = task_dir / "attempts" / "a2"
+    a2.mkdir(parents=True)
+    (a2 / "precheck.json").write_text(_precheck(
+        task_id, 2, patch_applies=False, base_feature_failed=False,
+        error_summary="candidate rejected before execution:\n- src/click/core.py: SyntaxError"),
+        encoding="utf-8")
+    if not (run_dir / "run.json").is_file():
+        (run_dir / "run.json").write_text(json.dumps({
+            "run_id": run_id, "status": "completed",
+            "config": {"base_commit": PINNED_BASE_COMMIT, "count": 2},
+            "started_at": "2026-11-29T10:00:00+00:00",
+            "finished_at": "2026-11-29T10:20:00+00:00"}), encoding="utf-8")
+    return task_dir
+
+
+@pytest.fixture
+def mixed(seeded: TestClient, sample_synthesized_task):  # type: ignore[no-untyped-def]
+    """Seeded packaged task + one precheck_failed and one rejected (synthesized) task."""
+    seed_unpackaged(FAILED_RUN, sample_synthesized_task, FAILED_ID, TaskStatus.PRECHECK_FAILED,
+                    FAILED_REASON)
+    seed_unpackaged(FAILED_RUN, sample_synthesized_task, REJECTED_ID, TaskStatus.REJECTED,
+                    "package guards: LeakageDetected", synthesized=True)
+    database.reindex_from_artifacts()
+    return seeded
+
+
+def test_list_tasks_exposes_reject_reason_and_counts(mixed: TestClient,
+                                                     sample_synthesized_task) -> None:
+    tasks = {t["task_id"]: t for t in mixed.get("/api/tasks").json()}
+    assert set(tasks) == {TASK_ID, FAILED_ID, REJECTED_ID}
+    packaged = tasks[TASK_ID]
+    assert packaged["reject_reason"] is None
+    assert packaged["fail_to_pass_count"] == len(sample_synthesized_task.fail_to_pass)
+    assert packaged["pass_to_pass_count"] == len(sample_synthesized_task.pass_to_pass)
+    failed = tasks[FAILED_ID]
+    assert (failed["status"], failed["reject_reason"]) == ("precheck_failed", FAILED_REASON)
+    assert (failed["fail_to_pass_count"], failed["pass_to_pass_count"]) == (0, 0)
+    rejected = tasks[REJECTED_ID]  # counts fall back to the run's synthesized.json
+    assert rejected["reject_reason"] == "package guards: LeakageDetected"
+    assert rejected["fail_to_pass_count"] == len(sample_synthesized_task.fail_to_pass)
+    assert rejected["pass_to_pass_count"] == len(sample_synthesized_task.pass_to_pass)
+
+
+def test_task_detail_for_precheck_failed_task_is_200(mixed: TestClient,
+                                                     sample_synthesized_task) -> None:
+    resp = mixed.get(f"/api/tasks/{FAILED_ID}")
+    assert resp.status_code == 200
+    d = resp.json()
+    assert d["task_id"] == FAILED_ID and d["package_path"] is None
+    assert (d["status"], d["reject_reason"]) == ("precheck_failed", FAILED_REASON)
+    assert d["run_id"] == FAILED_RUN and d["repair_attempts"] == 3
+    assert d["title"] == f"Title of {FAILED_ID}" and d["axis"] == "testing-completion"
+    assert d["target_files"] == ["src/click/testing.py"]
+    assert d["task_toml"] == "" and d["pass_to_pass"] == [] and d["validations"] == []
+    assert d["instruction_md"] == ""  # synthesis never succeeded
+    # Latest attempt with a patch (a1; a2 failed before producing one) and its test payload.
+    assert d["solution_patch"] == sample_synthesized_task.solution_patch
+    assert "def test_x" in d["feature_test_code"]
+    assert d["fail_to_pass"] == ["tests/test_feature_failed.py::test_x"]
+    attempts = d["stage1_attempts"]
+    assert [a["attempt"] for a in attempts] == [1, 2]
+    assert attempts[0]["patch_applies"] is True and attempts[0]["oracle_passed"] is False
+    assert attempts[1]["patch_applies"] is False and "SyntaxError" in attempts[1]["error_summary"]
+    assert set(attempts[0]) == {"attempt", "patch_applies", "base_feature_failed",
+                                "oracle_passed", "full_suite", "error_summary", "duration_sec"}
+
+
+def test_task_detail_for_rejected_task_uses_synthesized_json(mixed: TestClient,
+                                                             sample_synthesized_task) -> None:
+    d = mixed.get(f"/api/tasks/{REJECTED_ID}").json()
+    assert d["package_path"] is None and d["status"] == "rejected"
+    assert d["instruction_md"].strip() == sample_synthesized_task.instruction_md.strip()
+    assert d["solution_patch"] == sample_synthesized_task.solution_patch
+    assert d["feature_test_code"] == sample_synthesized_task.feature_test_code
+    assert d["fail_to_pass"] == sample_synthesized_task.fail_to_pass
+    assert d["pass_to_pass"] == []
+
+
+def test_task_detail_for_packaged_task_has_metadata(mixed: TestClient) -> None:
+    d = mixed.get(f"/api/tasks/{TASK_ID}").json()
+    assert d["package_path"] is not None and d["task_toml"]
+    assert (d["task_id"], d["run_id"], d["status"]) == (TASK_ID, SEED_RUN, "harbor_passed")
+    assert d["reject_reason"] is None and d["target_files"] == ["src/click/testing.py"]
+    assert d["stage1_attempts"] == []  # the seed's attempt has logs but no precheck.json
+    assert mixed.get("/api/tasks/click-42-missing").status_code == 404
+
+
+def test_unpackaged_task_actions_still_404(mixed: TestClient) -> None:
+    for path in (f"/api/tasks/{FAILED_ID}/export", f"/api/tasks/{FAILED_ID}/validate"):
+        resp = mixed.get(path) if path.endswith("export") else mixed.post(path)
+        assert resp.status_code == 404 and resp.json()["error"]["type"] == "NotFound"
+
+
+def test_stage1_log_falls_back_to_precheck_json(mixed: TestClient) -> None:
+    early = mixed.get(f"/api/tasks/{FAILED_ID}/logs/stage1_attempt_2")
+    assert early.status_code == 200
+    assert "status: failed" in early.text and "patch_applies: False" in early.text
+    assert "SyntaxError" in early.text
+    first = mixed.get(f"/api/tasks/{FAILED_ID}/logs/stage1_attempt_1").text
+    assert "oracle: 4/5 feature tests passed" in first
+    assert mixed.get(f"/api/tasks/{FAILED_ID}/logs/stage1_attempt_5").status_code == 404
+    # Packaged task with pytest logs but no precheck.json keeps the original behaviour.
+    seeded_log = mixed.get(f"/api/tasks/{TASK_ID}/logs/stage1_attempt_1").text
+    assert "collected 7" in seeded_log and "precheck.json" not in seeded_log
+
+
+def _package_only(task: SynthesizedTask) -> Path:
+    return write_task_package(task, pipeline.default_tasks_dir(), overwrite=True)
+
+
+def _status(c: TestClient) -> tuple[str, str | None]:
+    t = {x["task_id"]: x for x in c.get("/api/tasks").json()}[TASK_ID]
+    return t["status"], t["reject_reason"]
+
+
+def test_validate_syncs_task_status_and_survives_reindex(client: TestClient,
+                                                         sample_synthesized_task) -> None:
+    _package_only(sample_synthesized_task)
+    database.reindex_from_artifacts()
+    assert _status(client) == ("packaged", None)
+
+    assert client.post(f"/api/tasks/{TASK_ID}/validate").status_code == 200
+    assert _status(client) == ("harbor_passed", None)
+
+    def failing(package_path, *, run_id, sink):  # type: ignore[no-untyped-def]
+        return [_outcome("harbor_nop", 0.0), _outcome("harbor_oracle", 0.5, accepted=False)]
+
+    client.service._validate_fn = failing  # type: ignore[attr-defined]
+    assert client.post(f"/api/tasks/{TASK_ID}/validate").status_code == 200
+    assert _status(client) == ("harbor_failed", "harbor nop/oracle not accepted")
+
+    database.reindex_from_artifacts()  # validate runs replay oldest -> newest
+    assert _status(client) == ("harbor_failed", "harbor nop/oracle not accepted")
+
+
+def test_partial_harbor_results_keep_current_status(client: TestClient,
+                                                    sample_synthesized_task) -> None:
+    _package_only(sample_synthesized_task)
+    database.reindex_from_artifacts()
+    engine = client.service.engine  # type: ignore[attr-defined]
+    database.add_validations(engine, [_outcome("harbor_nop", 0.0, accepted=False)])
+    assert _status(client) == ("packaged", None)
+    database.add_validations(engine, [_outcome("mutant", 0.5, mutant_id="m01")])
+    assert _status(client) == ("packaged", None)
+
+
+def _write_evidence(mode_dir: str, outcome: ValidationOutcome) -> None:
+    folder = Path("artifacts/validation_evidence") / TASK_ID / mode_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    payload = {**outcome.model_dump(mode="json"), "errors": [], "harbor_exit_code": 0}
+    (folder / "outcome.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_fresh_clone_indexes_committed_evidence(client: TestClient,
+                                                sample_synthesized_task) -> None:
+    _package_only(sample_synthesized_task)  # no artifacts/runs: like a fresh clone
+    _write_evidence("harbor_nop", _outcome("harbor_nop", 0.0))
+    _write_evidence("harbor_oracle", _outcome("harbor_oracle", 1.0))
+    _write_evidence("mutant_m01", _outcome("mutant", 0.5, mutant_id="m01"))
+    broken = Path("artifacts/validation_evidence") / TASK_ID / "mutant_m02"
+    broken.mkdir(parents=True)
+    (broken / "outcome.json").write_text("{not json", encoding="utf-8")
+
+    assert database.reindex_from_artifacts() == {"runs": 0, "tasks": 0, "packages": 1}
+    t = client.get("/api/tasks").json()[0]
+    assert (t["status"], t["reject_reason"], t["run_id"]) == ("harbor_passed", None, None)
+    assert t["target_files"] == ["src/click/testing.py"]  # parsed from solution.patch
+    assert (t["nop_reward"], t["oracle_reward"]) == (0.0, 1.0)
+    assert (t["mutation_killed"], t["mutation_total"]) == (1, 1)
+    modes = [v["mode"] for v in client.get(f"/api/tasks/{TASK_ID}").json()["validations"]]
+    assert modes == ["harbor_nop", "harbor_oracle", "mutant"]
+
+    _write_evidence("harbor_oracle", _outcome("harbor_oracle", 0.5, accepted=False))
+    database.reindex_from_artifacts()
+    assert _status(client) == ("harbor_failed", "harbor nop/oracle not accepted")
+
+
+def test_patch_target_files_parsing() -> None:
+    patch = ("diff --git a/src/click/core.py b/src/click/core.py\n--- a/src/click/core.py\n"
+             "+++ b/src/click/core.py\n@@ -1 +1 @@\n-a\n+b\n"
+             "diff --git a/src/click/types.py b/src/click/types.py\n"
+             "+++ b/src/click/types.py\n")
+    assert database.patch_target_files(patch) == ["src/click/core.py", "src/click/types.py"]
+    assert database.patch_target_files("") == []
+
+
+def test_mutate_event_syncs_task_mid_run(seeded: TestClient) -> None:
+    run_dir = pipeline.run_dir_for(SEED_RUN)
+    record = pipeline.load_state(run_dir, TASK_ID)
+    assert record is not None
+    record = record.model_copy(update={"validations": [
+        _outcome("harbor_nop", 0.0), _outcome("harbor_oracle", 1.0),
+        _outcome("mutant", 0.5, mutant_id="m01"), _outcome("mutant", 0.0, mutant_id="m02"),
+        _outcome("mutant", 1.0, mutant_id="m03", accepted=False)]})
+    pipeline.save_state(run_dir, record)
+
+    def event(stage: str, data: dict) -> RunEvent:
+        return RunEvent(seq=99, run_id=SEED_RUN, stage=stage, task_id=TASK_ID,  # type: ignore[arg-type]
+                        message="x", timestamp=datetime.now(UTC), data=data)
+
+    service = seeded.service  # type: ignore[attr-defined]
+    service._on_event(event("synthesize", {}))  # no status, not mutate: no re-index
+    summary = seeded.get("/api/tasks").json()[0]
+    assert (summary["mutation_killed"], summary["mutation_total"]) == (1, 2)
+    service._on_event(event("mutate", {"killed": 2, "total": 3}))
+    summary = seeded.get("/api/tasks").json()[0]
+    assert (summary["mutation_killed"], summary["mutation_total"]) == (2, 3)
+
+
+def test_export_unknown_task_is_404(seeded: TestClient) -> None:
+    resp = seeded.get("/api/tasks/click-42-missing/export")
+    assert resp.status_code == 404 and resp.json()["error"]["type"] == "NotFound"
+
+
+def test_validate_while_cli_lock_held_is_409(seeded: TestClient) -> None:
+    with pipeline.RunLock("run_20261129_111111"):
+        resp = seeded.post(f"/api/tasks/{TASK_ID}/validate")
+    assert resp.status_code == 409 and resp.json()["error"]["type"] == "RunConflict"
+
+
+def test_reindex_survives_unreadable_run_files(seeded: TestClient) -> None:
+    for run_id, content in (("run_20261129_120000", "{not json"),
+                            ("run_20261129_120001", "[1, 2, 3]")):
+        run_dir = pipeline.run_dir_for(run_id)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run.json").write_text(content, encoding="utf-8")
+    bad_validate = pipeline.run_dir_for("run_20261129_120002")
+    bad_validate.mkdir(parents=True, exist_ok=True)
+    (bad_validate / "run.json").write_text(json.dumps({
+        "kind": "validate", "run_id": "run_20261129_120002", "status": "completed"}),
+        encoding="utf-8")
+    (bad_validate / "validation.json").write_text("[{\"mode\": 42}]", encoding="utf-8")
+
+    counts = database.reindex_from_artifacts()
+    assert counts["tasks"] == 1 and counts["packages"] == 1
+    tasks = seeded.get("/api/tasks").json()
+    assert [t["task_id"] for t in tasks] == [TASK_ID] and tasks[0]["status"] == "harbor_passed"

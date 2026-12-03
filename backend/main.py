@@ -96,6 +96,20 @@ class TaskSummary(BaseModel):
     oracle_reward: float | None
     mutation_killed: int
     mutation_total: int
+    # v2.1 additive fields (UI_DESIGN_BRIEF §9.1)
+    reject_reason: str | None = None
+    fail_to_pass_count: int = 0
+    pass_to_pass_count: int = 0
+
+
+class Stage1Attempt(BaseModel):
+    attempt: int
+    patch_applies: bool = False
+    base_feature_failed: bool = False
+    oracle_passed: bool = False
+    full_suite: bool = False
+    error_summary: str = ""
+    duration_sec: float = 0.0
 
 
 class TaskDetail(BaseModel):
@@ -106,7 +120,18 @@ class TaskDetail(BaseModel):
     fail_to_pass: list[str]
     pass_to_pass: list[str]
     validations: list[ValidationOutcome]
-    package_path: str
+    package_path: str | None = None  # None: the task never got a Harbor package
+    # v2.1 additive fields (UI_DESIGN_BRIEF §9.2)
+    task_id: str
+    run_id: str | None = None
+    axis: str | None = None
+    title: str | None = None
+    difficulty: str | None = None
+    target_files: list[str] = Field(default_factory=list)
+    status: str = "packaged"
+    reject_reason: str | None = None
+    repair_attempts: int = 0
+    stage1_attempts: list[Stage1Attempt] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):
@@ -114,6 +139,10 @@ class HealthResponse(BaseModel):
     docker: bool
     harbor_version: str | None
     base_commit: str
+    # v2.1 additive fields (UI_DESIGN_BRIEF §9.3); never includes API keys
+    llm_provider: str = ""
+    llm_model: str = ""
+    release_tag: str = ""
 
 
 # --------------------------------------------------------------------------------------
@@ -146,14 +175,7 @@ def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-def _outcome(row: ValidationRow) -> ValidationOutcome:
-    return ValidationOutcome(task_id=row.task_id, mode=row.mode, reward=row.reward,  # type: ignore[arg-type]
-                             passed_feature=row.passed_feature, total_feature=row.total_feature,
-                             passed_regression=row.passed_regression,
-                             total_regression=row.total_regression,
-                             duration_sec=row.duration_sec, log_path=row.log_path,
-                             accepted=row.accepted, status=row.status,  # type: ignore[arg-type]
-                             mutant_id=row.mutant_id)
+_outcome = database.outcome_from_row
 
 
 def _latest(rows: list[ValidationRow], mode: str) -> ValidationRow | None:
@@ -175,6 +197,9 @@ def _task_summary(session: Any, row: TaskRow) -> TaskSummary:
         nop_reward=nop.reward if nop else None, oracle_reward=oracle.reward if oracle else None,
         mutation_killed=sum(1 for m in mutants.values() if m.accepted),
         mutation_total=len(mutants),
+        reject_reason=row.reject_reason,
+        fail_to_pass_count=row.fail_to_pass_count or 0,
+        pass_to_pass_count=row.pass_to_pass_count or 0,
     )
 
 
@@ -186,7 +211,8 @@ def _inside(path: Path, root: Path) -> bool:
     return resolved == base or base in resolved.parents
 
 
-def _package_dir(session: Any, task_id: str) -> Path:
+def _find_package_dir(session: Any, task_id: str) -> Path | None:
+    """The task's Harbor package directory, or ``None`` (validates ``task_id``; never 404s)."""
     pipeline.require_task_id(task_id)
     row = session.get(TaskRow, task_id)
     candidates = []
@@ -196,7 +222,107 @@ def _package_dir(session: Any, task_id: str) -> Path:
     for path in candidates:
         if path.is_dir() and path.name == task_id:
             return path
-    raise NotFound(f"task package not found: {task_id}")
+    return None
+
+
+def _package_dir(session: Any, task_id: str) -> Path:
+    path = _find_package_dir(session, task_id)
+    if path is None:
+        raise NotFound(f"task package not found: {task_id}")
+    return path
+
+
+def _read_json_obj(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _attempt_dirs(task_dir: Path | None) -> list[tuple[int, Path]]:
+    """``attempts/a<n>`` directories sorted by attempt number."""
+    root = task_dir / "attempts" if task_dir is not None else None
+    if root is None or not root.is_dir():
+        return []
+    found = []
+    for path in root.iterdir():
+        match = re.fullmatch(r"a([1-9]\d{0,2})", path.name)
+        if match and path.is_dir():
+            found.append((int(match.group(1)), path))
+    return sorted(found)
+
+
+def _stage1_attempts(task_dir: Path | None) -> list[Stage1Attempt]:
+    """Stage 1 summaries from ``attempts/a<n>/precheck.json`` (unreadable files are skipped)."""
+    attempts = []
+    for number, path in _attempt_dirs(task_dir):
+        data = _read_json_obj(path / "precheck.json")
+        if data is None:
+            continue
+        try:
+            attempts.append(Stage1Attempt.model_validate({
+                "attempt": number,
+                **{k: data[k] for k in Stage1Attempt.model_fields if k in data and k != "attempt"},
+            }))
+        except ValueError:
+            logger.warning("ignoring malformed %s", path / "precheck.json")
+    return attempts
+
+
+def _row_meta(row: TaskRow | None) -> dict[str, Any]:
+    if row is None:
+        return {}
+    return {"run_id": row.run_id, "axis": row.axis, "title": row.title,
+            "difficulty": row.difficulty,
+            "target_files": json.loads(row.target_files_json or "[]"),
+            "status": row.status, "reject_reason": row.reject_reason,
+            "repair_attempts": row.repair_attempts}
+
+
+def _unpackaged_sources(task_dir: Path | None) -> dict[str, Any]:
+    """Best-effort instruction/patch/tests for a task without a package.
+
+    ``synthesized.json`` (written once synthesis succeeded) wins; otherwise the latest Stage 1
+    attempt's ``solution.patch`` and ``tests_payload`` (feature test, fail_to_pass).
+    """
+    out: dict[str, Any] = {"instruction_md": "", "solution_patch": "", "feature_test_code": "",
+                           "fail_to_pass": []}
+    if task_dir is None:
+        return out
+    synthesized = _read_json_obj(task_dir / "synthesized.json")
+    if synthesized is not None:
+        f2p = synthesized.get("fail_to_pass")
+        out.update(
+            instruction_md=str(synthesized.get("instruction_md") or ""),
+            solution_patch=str(synthesized.get("solution_patch") or ""),
+            feature_test_code=str(synthesized.get("feature_test_code") or ""),
+            fail_to_pass=[str(v) for v in f2p] if isinstance(f2p, list) else [],
+        )
+        return out
+    for _number, path in reversed(_attempt_dirs(task_dir)):
+        if not out["solution_patch"] and (path / "solution.patch").is_file():
+            out["solution_patch"] = _read(path / "solution.patch")
+        payload = path / "tests_payload"
+        features = sorted(payload.glob("test_feature_*.py")) if payload.is_dir() else []
+        if not out["feature_test_code"] and features:
+            out["feature_test_code"] = _read(features[0])
+            out["fail_to_pass"] = _read_list(payload / "fail_to_pass.json")
+        if out["solution_patch"] and out["feature_test_code"]:
+            break
+    return out
+
+
+def _blueprint_meta(task_dir: Path | None) -> dict[str, Any]:
+    """Title/axis/difficulty/target_files from ``blueprint.json`` (fills gaps in DB metadata)."""
+    data = _read_json_obj(task_dir / "blueprint.json") if task_dir is not None else None
+    if data is None:
+        return {}
+    meta: dict[str, Any] = {k: data[k] for k in ("axis", "title", "difficulty")
+                            if isinstance(data.get(k), str)}
+    if isinstance(data.get("target_files"), list):
+        meta["target_files"] = [str(v) for v in data["target_files"]]
+    return meta
 
 
 def _read(path: Path) -> str:
@@ -246,6 +372,9 @@ def _evidence_log(session: Any, task_id: str, evidence: str) -> str:
         attempt = int(evidence.rsplit("_", 1)[1])
         base = pipeline.run_dir_for(row.run_id) / "tasks" / task_id / "attempts" / f"a{attempt}"
         parts = []
+        precheck = _read_json_obj(base / "precheck.json")
+        if precheck is not None:
+            parts.append(_precheck_header(attempt, precheck).encode("utf-8"))
         for label, rel in (("collect", "collect.log"), ("oracle", "oracle/pytest.log"),
                            ("base", "base/pytest.log")):
             path = base / rel
@@ -272,6 +401,23 @@ def _evidence_log(session: Any, task_id: str, evidence: str) -> str:
     return _truncate_log(path.read_bytes())
 
 
+def _precheck_header(attempt: int, data: dict[str, Any]) -> str:
+    """Concise Stage 1 summary from ``precheck.json`` (present even if pytest never ran)."""
+    passed = bool(data.get("patch_applies") and data.get("base_feature_failed")
+                  and data.get("oracle_passed"))
+    lines = [
+        f"===== stage1 attempt {attempt}: precheck.json =====",
+        f"status: {'passed' if passed else 'failed'}",
+        f"patch_applies: {bool(data.get('patch_applies'))}",
+        f"base_feature_failed: {bool(data.get('base_feature_failed'))}",
+        f"oracle_passed: {bool(data.get('oracle_passed'))}",
+        f"full_suite: {bool(data.get('full_suite'))}",
+    ]
+    summary = str(data.get("error_summary") or "").strip()
+    lines.append(f"error_summary:\n{summary}" if summary else "error_summary: (none)")
+    return "\n".join(lines) + "\n"
+
+
 class _HealthCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -285,7 +431,10 @@ class _HealthCache:
         settings = get_settings()
         value = HealthResponse(docker=sandbox_precheck.docker_available(),
                                harbor_version=_harbor_version(settings.harbor_bin),
-                               base_commit=settings.click_base_commit)
+                               base_commit=settings.click_base_commit,
+                               llm_provider=settings.llm_provider,
+                               llm_model=settings.llm_model,
+                               release_tag=settings.click_release_tag)
         with self._lock:
             self._value, self._at = value, time.monotonic()
         return value
@@ -422,9 +571,22 @@ def create_app(*, service: RunService | None = None, reindex_on_startup: bool = 
 
     @app.get("/api/tasks/{task_id}", response_model=TaskDetail)
     def get_task(task_id: str, request: Request) -> TaskDetail:
+        """Packaged tasks read the package; unpackaged ones (proposed, synthesized,
+        precheck_failed, rejected) return DB metadata + Stage 1 attempts with
+        ``package_path=None`` instead of 404. 404 only if the task is unknown."""
         with database.session_scope(svc(request).engine) as s:
-            pkg = _package_dir(s, task_id)
-            rows = database.list_validation_rows(s, task_id)
+            pkg = _find_package_dir(s, task_id)  # validates task_id (400 on bad input)
+            row = s.get(TaskRow, task_id)
+            if row is None and pkg is None:
+                raise NotFound(f"task not found: {task_id}")
+            validations = [_outcome(r) for r in database.list_validation_rows(s, task_id)]
+            meta = _row_meta(row)
+        run_task_dir = database.run_task_dir(meta.get("run_id"), task_id)
+        meta = {**_blueprint_meta(run_task_dir), **{k: v for k, v in meta.items()
+                                                    if v not in (None, "", [])}}
+        common = {"task_id": task_id, "validations": validations,
+                  "stage1_attempts": _stage1_attempts(run_task_dir), **meta}
+        if pkg is not None:
             features = sorted((pkg / "tests").glob("test_feature_*.py"))
             return TaskDetail(
                 task_toml=_read(pkg / "task.toml"),
@@ -433,9 +595,11 @@ def create_app(*, service: RunService | None = None, reindex_on_startup: bool = 
                 feature_test_code=_read(features[0]) if features else "",
                 fail_to_pass=_read_list(pkg / "tests" / "fail_to_pass.json"),
                 pass_to_pass=_read_list(pkg / "tests" / "pass_to_pass.json"),
-                validations=[_outcome(r) for r in rows],
                 package_path=str(pkg),
+                **common,
             )
+        return TaskDetail(task_toml="", pass_to_pass=[], package_path=None,
+                          **_unpackaged_sources(run_task_dir), **common)
 
     @app.post("/api/tasks/{task_id}/validate", response_model=list[ValidationOutcome])
     def validate_task(task_id: str, request: Request) -> list[ValidationOutcome]:
