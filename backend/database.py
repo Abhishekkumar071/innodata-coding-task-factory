@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from backend.models import Base, RunRow, TaskRow, ValidationRow
 from task_factory import pipeline
 from task_factory.config import get_settings
+from task_factory.errors import ConfigError
 from task_factory.schemas import RunConfig, TaskRecord, ValidationOutcome
 
 logger = logging.getLogger("backend.database")
@@ -130,22 +131,65 @@ def set_run_status(engine: Engine, run_id: str, status: str, *, error: str | Non
             row.completed_at = completed_at
 
 
-def _package_counts(package_path: str | None) -> tuple[int, int]:
-    if not package_path:
-        return 0, 0
-    counts = []
-    for name in ("fail_to_pass.json", "pass_to_pass.json"):
-        path = Path(package_path) / "tests" / name
+HARBOR_FAILED_REASON = "harbor nop/oracle not accepted"
+
+
+def _json_list_len(path: Path) -> int | None:
+    """Length of a JSON array file, or ``None`` if missing/unreadable/not a list."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return len(value) if isinstance(value, list) else None
+
+
+def run_task_dir(run_id: str | None, task_id: str) -> Path | None:
+    """``artifacts/runs/<run_id>/tasks/<task_id>`` for valid IDs, else ``None`` (never raises)."""
+    if not run_id:
+        return None
+    try:
+        return pipeline.run_dir_for(pipeline.require_run_id(run_id)) / "tasks" / \
+            pipeline.require_task_id(task_id)
+    except ConfigError:
+        return None
+
+
+def _task_counts(record: TaskRecord) -> tuple[int, int]:
+    """(fail_to_pass, pass_to_pass) counts: package JSONs first, else the run's synthesized.json."""
+    if record.package_path:
+        tests = Path(record.package_path) / "tests"
+        f2p = _json_list_len(tests / "fail_to_pass.json")
+        p2p = _json_list_len(tests / "pass_to_pass.json")
+        if f2p is not None or p2p is not None:
+            return f2p or 0, p2p or 0
+    task_dir = run_task_dir(record.run_id, record.task_id)
+    if task_dir is not None:
         try:
-            counts.append(len(json.loads(path.read_text(encoding="utf-8"))))
-        except (OSError, ValueError, TypeError):
-            counts.append(0)
-    return counts[0], counts[1]
+            synthesized = json.loads((task_dir / "synthesized.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            synthesized = None
+        if isinstance(synthesized, dict):
+            f2p = synthesized.get("fail_to_pass")
+            p2p = synthesized.get("pass_to_pass")
+            return (len(f2p) if isinstance(f2p, list) else 0,
+                    len(p2p) if isinstance(p2p, list) else 0)
+    return 0, 0
+
+
+def outcome_from_row(row: ValidationRow) -> ValidationOutcome:
+    """The API/pipeline model for a stored validation row."""
+    return ValidationOutcome(task_id=row.task_id, mode=row.mode, reward=row.reward,  # type: ignore[arg-type]
+                             passed_feature=row.passed_feature, total_feature=row.total_feature,
+                             passed_regression=row.passed_regression,
+                             total_regression=row.total_regression,
+                             duration_sec=row.duration_sec, log_path=row.log_path,
+                             accepted=row.accepted, status=row.status,  # type: ignore[arg-type]
+                             mutant_id=row.mutant_id)
 
 
 def upsert_task(engine: Engine, record: TaskRecord) -> None:
     """Insert/replace the task row (PK = task_id: the latest run wins) and its validations."""
-    f2p, p2p = _package_counts(record.package_path)
+    f2p, p2p = _task_counts(record)
     with write_lock, session_scope(engine) as s:
         if record.run_id and s.get(RunRow, record.run_id) is None:
             s.add(RunRow(id=record.run_id, base_commit=get_settings().click_base_commit,
@@ -181,11 +225,38 @@ def _validation_row(o: ValidationOutcome) -> ValidationRow:
 
 
 def add_validations(engine: Engine, outcomes: list[ValidationOutcome]) -> None:
-    """Append outcomes (e.g. POST /validate); the newest row per mode is the current one."""
+    """Append outcomes (e.g. POST /validate); the newest row per mode is the current one.
+
+    Once a task has both a ``harbor_nop`` and a ``harbor_oracle`` result, its status follows
+    the latest pair (ADR-11): ``harbor_passed`` if both are accepted, else ``harbor_failed``.
+    Tasks with only one Harbor mode (or only non-Harbor rows) keep their current status.
+    """
     with write_lock, session_scope(engine) as s:
+        touched: list[str] = []
         for o in outcomes:
             if s.get(TaskRow, o.task_id) is not None:
                 s.add(_validation_row(o))
+                if o.task_id not in touched:
+                    touched.append(o.task_id)
+        s.flush()
+        for task_id in touched:
+            _sync_harbor_status(s, task_id)
+
+
+def _sync_harbor_status(session: Session, task_id: str) -> None:
+    row = session.get(TaskRow, task_id)
+    if row is None:
+        return
+    latest: dict[str, ValidationRow] = {}
+    for v in list_validation_rows(session, task_id):
+        if v.mode in pipeline.HARBOR_MODES:
+            latest[v.mode] = v  # ordered by id: the newest row per mode wins
+    if len(latest) < len(pipeline.HARBOR_MODES):
+        return
+    if pipeline.harbor_passed([outcome_from_row(v) for v in latest.values()]):
+        row.status, row.reject_reason = "harbor_passed", None
+    else:
+        row.status, row.reject_reason = "harbor_failed", HARBOR_FAILED_REASON
 
 
 def replace_mutant_validations(engine: Engine, task_id: str,
@@ -210,8 +281,55 @@ def replace_mutant_validations(engine: Engine, task_id: str,
 # --------------------------------------------------------------------------------------
 
 
+def patch_target_files(patch: str) -> list[str]:
+    """Files touched by a unified diff (``diff --git``/``+++ b/`` headers), in order, unique."""
+    files: list[str] = []
+    for line in patch.splitlines():
+        path: str | None = None
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4 and parts[3].startswith("b/"):
+                path = parts[3][2:]
+        elif line.startswith("+++ b/"):
+            path = line[len("+++ b/"):].strip()
+        if path and path != "/dev/null" and path not in files:
+            files.append(path)
+    return files
+
+
+def _evidence_sort_key(folder: str) -> tuple[int, str]:
+    order = {"harbor_nop": 0, "harbor_oracle": 1}
+    return order.get(folder, 2), folder
+
+
+def _evidence_outcomes(task_id: str) -> list[ValidationOutcome]:
+    """Committed ``validation_evidence/<task_id>/*/outcome.json`` (nop, oracle, mutant_*)."""
+    root = Path(get_settings().artifacts_dir) / "validation_evidence" / task_id
+    if not root.is_dir():
+        return []
+    outcomes: list[ValidationOutcome] = []
+    folders = sorted((p for p in root.iterdir() if p.is_dir()),
+                     key=lambda p: _evidence_sort_key(p.name))
+    for folder in folders:
+        path = folder / "outcome.json"
+        if not path.is_file():
+            continue
+        try:
+            outcome = ValidationOutcome.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("ignoring unreadable evidence %s", path)
+            continue
+        if outcome.task_id == task_id:
+            outcomes.append(outcome)
+    return outcomes
+
+
 def _package_record(task_dir: Path) -> TaskRecord | None:
-    """Minimal record for a shipped package that no indexed run produced."""
+    """Record for a shipped package that no indexed run produced (e.g. a fresh clone).
+
+    ``target_files`` come from ``solution/solution.patch``; validations and status come from
+    committed ``artifacts/validation_evidence/<task_id>/*/outcome.json``.
+    """
     try:
         meta = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))["metadata"]
     except (OSError, ValueError, KeyError):
@@ -224,9 +342,21 @@ def _package_record(task_dir: Path) -> TaskRecord | None:
                 title = line[2:].strip()
                 break
     try:
+        patch = (task_dir / "solution" / "solution.patch").read_text(encoding="utf-8")
+    except OSError:
+        patch = ""
+    validations = _evidence_outcomes(task_dir.name)
+    status, reason = "packaged", None
+    if pipeline.harbor_passed(validations):
+        status = "harbor_passed"
+    elif any(v.mode in pipeline.HARBOR_MODES for v in validations):
+        status, reason = "harbor_failed", HARBOR_FAILED_REASON
+    try:
         return TaskRecord(task_id=task_dir.name, run_id="", axis=meta.get("axis"),
-                          title=title, difficulty=meta.get("difficulty"), target_files=[],
-                          status="packaged", package_path=str(task_dir))
+                          title=title, difficulty=meta.get("difficulty"),
+                          target_files=patch_target_files(patch), status=status,
+                          package_path=str(task_dir), reject_reason=reason,
+                          validations=validations)
     except ValueError:
         return None
 
@@ -239,8 +369,11 @@ def index_run(engine: Engine, run_id: str) -> int:
         return 0
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except ValueError:
+    except (OSError, ValueError):
         logger.warning("unreadable %s", meta_path)
+        return 0
+    if not isinstance(meta, dict):
+        logger.warning("ignoring malformed %s (not a JSON object)", meta_path)
         return 0
     status = meta.get("status") or "failed"
     error = meta.get("error")
@@ -265,9 +398,14 @@ def index_run(engine: Engine, run_id: str) -> int:
     kind = meta.get("kind")
     if kind in ("validate", "mutate"):
         outcomes_path = run_dir / "validation.json"
+        outcomes: list[ValidationOutcome] = []
         if outcomes_path.is_file():
-            outcomes = [ValidationOutcome.model_validate(o)
-                        for o in json.loads(outcomes_path.read_text(encoding="utf-8"))]
+            try:
+                outcomes = [ValidationOutcome.model_validate(o)
+                            for o in json.loads(outcomes_path.read_text(encoding="utf-8"))]
+            except (OSError, ValueError, TypeError):
+                logger.warning("ignoring unreadable %s", outcomes_path)
+        if outcomes:
             if kind == "mutate":
                 for tid in sorted({o.task_id for o in outcomes}):
                     replace_mutant_validations(engine, tid, outcomes)
@@ -322,8 +460,11 @@ __all__ = [
     "index_run",
     "init_db",
     "list_validation_rows",
+    "outcome_from_row",
+    "patch_target_files",
     "reindex_from_artifacts",
     "replace_mutant_validations",
+    "run_task_dir",
     "session_scope",
     "set_run_status",
     "upsert_run",
