@@ -166,6 +166,31 @@ export function getTasks(runId?: string): Promise<TaskSummary[]> {
 // Get individual task details
 export function getTask(taskId: string): Promise<TaskInspector> {
   if (USE_MOCKS) {
+    const task = mockTasks.find((item) => item.task_id === taskId)
+
+    if (!task) {
+      return Promise.reject(
+        new ApiRequestError('Task not found.', 'NotFound', 404),
+      )
+    }
+
+    const unpackagedStatuses = [
+      'proposed',
+      'synthesized',
+      'precheck_failed',
+      'rejected',
+    ]
+
+    if (unpackagedStatuses.includes(task.status)) {
+      return Promise.reject(
+        new ApiRequestError(
+          'Task details are not available because this task is not packaged.',
+          'NotFound',
+          404,
+        ),
+      )
+    }
+
     return Promise.resolve(getMockTask(taskId))
   }
 
@@ -197,6 +222,17 @@ export async function getTaskLogs(
   evidence: TaskLogEvidence
 ): Promise<string> {
   if (USE_MOCKS) {
+    if (taskId === 'task-mock-005' && evidence.startsWith('stage1_attempt_')) {
+      return `Mock Stage 1 sandbox log
+    Task ID: task-mock-005
+    Status: proposed
+    Package: not created
+
+    This is demonstration data for the frontend mock flow.
+    No actual sandbox output is recorded for this task.
+    `
+    }
+
     if (taskId !== 'task-mock-001') {
       return 'No mock log is available for this task.'
     }

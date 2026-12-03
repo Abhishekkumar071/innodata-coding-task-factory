@@ -4,15 +4,27 @@ import type {
   TaskInspector as TaskInspectorData,
   TaskSummary,
   ValidationMode,
+  ValidationOutcome,
 } from '../../types/api'
 import {
+  ApiRequestError,
   getTask,
   getTaskLogs,
+  validateTask,
+  exportTask,
   type TaskLogEvidence,
 } from '../../services/api'
+import ReactMarkdown from 'react-markdown'
+import DiffViewer from 'react-diff-viewer-continued'
+import remarkGfm from 'remark-gfm'
 
 interface TaskInspectorProps {
   task: TaskSummary | null
+  tasks: TaskSummary[]
+  isLoading: boolean
+  error: string | null
+  onRefresh: () => void
+  onSelectTask: (task: TaskSummary) => void
 }
 
 type InspectorTab =
@@ -31,6 +43,7 @@ interface LoadedTask {
 interface TaskError {
   taskId: string
   message: string
+  statusCode: number | null
 }
 
 const tabs: { value: InspectorTab; label: string }[] = [
@@ -84,6 +97,76 @@ function getStatusStyle(status: string): string {
 
   return 'bg-[var(--surface-muted)] text-[var(--text-muted)]'
 }
+
+
+
+type ParsedPatch = {
+  oldValue: string
+  newValue: string
+}
+
+function parseUnifiedPatch(patch: string): ParsedPatch | null {
+  if (!patch.trim()) return null
+
+  const lines = patch.split(/\r?\n/)
+
+  // Remove the empty item caused by a trailing newline.
+  if (lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+
+  // Avoid combining unrelated files into one diff.
+  const fileHeaders = lines.filter((line) =>
+    line.startsWith('diff --git '),
+  )
+  if (fileHeaders.length > 1) return null
+
+  const oldLines: string[] = []
+  const newLines: string[] = []
+
+  let insideHunk = false
+  let hasHunk = false
+  let hasChange = false
+
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      if (insideHunk) break
+      continue
+    }
+
+    if (line.startsWith('@@')) {
+      insideHunk = true
+      hasHunk = true
+      continue
+    }
+
+    if (!insideHunk) continue
+
+    if (line.startsWith('\\ No newline')) continue
+
+    if (line.startsWith('+')) {
+      newLines.push(line.slice(1))
+      hasChange = true
+    } else if (line.startsWith('-')) {
+      oldLines.push(line.slice(1))
+      hasChange = true
+    } else if (line.startsWith(' ')) {
+      const content = line.slice(1)
+      oldLines.push(content)
+      newLines.push(content)
+    } else {
+      return null
+    }
+  }
+
+  if (!hasHunk || !hasChange) return null
+
+  return {
+    oldValue: oldLines.join('\n'),
+    newValue: newLines.join('\n'),
+  }
+}
+
 
 function getTabContent(
   tab: InspectorTab,
@@ -149,13 +232,18 @@ function LoadingState() {
   )
 }
 
-export default function TaskInspector({
-  task,
-}: TaskInspectorProps) {
+function TaskInspectorContent({ task }: { task: TaskSummary }) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('toml')
   const [loadedTask, setLoadedTask] = useState<LoadedTask | null>(null)
   const [taskError, setTaskError] = useState<TaskError | null>(null)
   const [retryCount, setRetryCount] = useState(0)
+
+  const [isValidating, setIsValidating] = useState(false)
+  const [isExporting, setIsExporting] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionMessage, setActionMessage] = useState<string | null>(null)
+  const [validationResult, setValidationResult] =
+    useState<ValidationOutcome[] | null>(null)
 
   const [logSource, setLogSource] = useState<
     'stage1' | 'harbor_nop' | 'harbor_oracle'
@@ -169,6 +257,8 @@ export default function TaskInspector({
     error: string | null
   } | null>(null)
 
+  const taskId = task.task_id
+
   const invalidStage1Attempt =
     logSource === 'stage1' &&
     (!Number.isInteger(attemptNumber) ||
@@ -181,8 +271,8 @@ export default function TaskInspector({
       : logSource
 
   const currentLogKey =
-    task?.task_id && activeTab === 'logs' && !invalidStage1Attempt
-      ? `${task.task_id}:${activeLogEvidence}`
+    activeTab === 'logs' && !invalidStage1Attempt
+      ? `${taskId}:${activeLogEvidence}`
       : null
 
   const logLoading =
@@ -196,18 +286,13 @@ export default function TaskInspector({
 
   // Load task details
   useEffect(() => {
-    const taskId = task?.task_id
-
-    if (!taskId) {
-      return
-    }
-
     let isActive = true
 
     getTask(taskId)
       .then((data) => {
         if (isActive) {
           setLoadedTask({ taskId, data })
+          setTaskError(null)
         }
       })
       .catch((error: unknown) => {
@@ -218,6 +303,10 @@ export default function TaskInspector({
               error instanceof Error
                 ? error.message
                 : 'Failed to load task details.',
+            statusCode:
+              error instanceof ApiRequestError
+                ? error.statusCode
+                : null,
           })
         }
       })
@@ -225,13 +314,11 @@ export default function TaskInspector({
     return () => {
       isActive = false
     }
-  }, [task?.task_id, retryCount])
+  }, [taskId, retryCount])
 
   // Load trial logs
   useEffect(() => {
-    const taskId = task?.task_id
-
-    if (!taskId || activeTab !== 'logs' || invalidStage1Attempt) {
+    if (activeTab !== 'logs' || invalidStage1Attempt) {
       return
     }
 
@@ -269,36 +356,261 @@ export default function TaskInspector({
     return () => {
       isActive = false
     }
-  }, [
-    task?.task_id,
-    activeTab,
-    logSource,
-    attemptNumber,
-    invalidStage1Attempt,
-  ])
+  }, [taskId, activeTab, logSource, attemptNumber, invalidStage1Attempt])
 
-  if (!task) {
-    return (
-      <div className="flex min-h-[320px] items-center justify-center rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] p-8 text-center">
-        <div className="max-w-sm">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--brand-soft)] text-xl text-[var(--brand)]">
-            ◇
-          </div>
-          <h3 className="mt-4 text-base font-semibold text-[var(--text)]">
-            Select a task to inspect
-          </h3>
-          <p className="mt-2 text-sm leading-6 text-[var(--text-muted)]">
-            Open the Tasks page and choose Inspect on a task to
-            explore its instructions, solution, tests and validation
-            evidence.
-          </p>
-        </div>
-      </div>
-    )
+  // Copy task ID
+  const handleCopyTaskId = async () => {
+    setActionError(null)
+    setActionMessage(null)
+
+    try {
+      await navigator.clipboard.writeText(taskId)
+      setActionMessage('Task ID copied.')
+    } catch {
+      setActionError('Unable to copy Task ID.')
+    }
   }
 
-  if (loadedTask?.taskId !== task.task_id) {
-    if (taskError?.taskId === task.task_id) {
+  // Export task package
+  const handleExportTask = async () => {
+    setIsExporting(true)
+    setActionError(null)
+    setActionMessage(null)
+
+    try {
+      const blob = await exportTask(taskId)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+
+      link.href = url
+      link.download =
+        blob.type === 'text/plain'
+          ? `task-${taskId}-mock-preview.txt`
+          : `task-${taskId}.zip`
+
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+
+      if (blob.type === 'text/plain') {
+        setActionMessage(
+          'Mock preview downloaded; this is not a real ZIP package.',
+        )
+      } else {
+        setActionMessage('Task ZIP downloaded.')
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : 'Unable to export task.',
+      )
+    } finally {
+      setIsExporting(false)
+    }
+  }
+
+  // Re-run validation
+  const handleRerunValidation = async () => {
+    const confirmed = window.confirm(
+      'Re-run Harbor validation for this task?',
+    )
+
+    if (!confirmed) return
+
+    setIsValidating(true)
+    setActionError(null)
+    setActionMessage(null)
+    setValidationResult(null)
+
+    try {
+      const result = await validateTask(taskId)
+      setValidationResult(result)
+      setActiveTab('validation')
+
+      if (result.length === 0) {
+        setActionMessage(
+          'Validation request completed. No outcomes were returned.',
+        )
+      } else {
+        setActionMessage('Validation results received.')
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : 'Harbor validation failed.',
+      )
+    } finally {
+      setIsValidating(false)
+    }
+  }
+
+  if (loadedTask?.taskId !== taskId) {
+    const isNotPackaged404 =
+      taskError?.taskId === taskId &&
+      taskError.statusCode === 404 &&
+      ['proposed', 'synthesized', 'precheck_failed', 'rejected'].includes(
+        task.status,
+      )
+
+    if (isNotPackaged404) {
+      const hasFailedSandboxCheck = [
+        'precheck_failed',
+        'rejected',
+      ].includes(task.status)
+
+      return (
+        <div className="space-y-5">
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  Task details
+                </p>
+
+                <h2 className="mt-2 text-xl font-semibold text-[var(--text)]">
+                  {task.title}
+                </h2>
+
+                <p className="mt-2 break-all font-mono text-xs text-[var(--text-muted)]">
+                  {taskId}
+                </p>
+              </div>
+
+              <span
+                className={`rounded-full px-3 py-1.5 text-xs font-medium ${getStatusStyle(task.status)}`}
+              >
+                {formatStatus(task.status)}
+              </span>
+            </div>
+
+            <div className="my-5 border-t border-[var(--border)]" />
+
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3">
+              <InfoItem label="Axis" value={task.axis} />
+              <InfoItem label="Difficulty" value={task.difficulty} />
+              <InfoItem
+                label="Repair attempts"
+                value={task.repair_attempts}
+              />
+            </div>
+
+            {task.target_files.length > 0 && (
+              <div className="mt-5">
+                <p className="text-xs font-semibold text-[var(--text-muted)]">
+                  Target files
+                </p>
+
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {task.target_files.map((file) => (
+                    <span
+                      key={file}
+                      className="max-w-full break-all rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-1.5 font-mono text-xs text-[var(--text)]"
+                    >
+                      {file}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-2xl border border-[var(--error)]/20 bg-[var(--error-soft)] p-5">
+            <h3 className="font-semibold text-[var(--error)]">
+              {hasFailedSandboxCheck
+                ? 'This task did not pass the sandbox check'
+                : 'Task package is not available yet'}
+            </h3>
+
+            <p className="mt-2 text-sm text-[var(--text)]">
+              {hasFailedSandboxCheck
+                ? 'The task could not complete the sandbox validation. You can inspect the recorded attempt log to understand what happened.'
+                : 'This task does not have a packaged task detail available yet.'}
+            </p>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('logs')}
+              className="mt-4 rounded-lg bg-[var(--error)] px-4 py-2 text-sm font-medium text-white transition hover:opacity-90"
+            >
+              View sandbox log
+            </button>
+          </section>
+
+          {activeTab === 'logs' && (
+            <section className="space-y-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
+              <div>
+                <h3 className="font-semibold text-[var(--text)]">
+                  Sandbox attempt log
+                </h3>
+                <p className="mt-1 text-sm text-[var(--text-muted)]">
+                  Inspect the recorded Stage 1 attempt.
+                </p>
+              </div>
+
+              <div className="w-36">
+                <label
+                  htmlFor="fallback-attempt-number"
+                  className="mb-2 block text-xs font-medium text-[var(--text-muted)]"
+                >
+                  Attempt number
+                </label>
+
+                <input
+                  id="fallback-attempt-number"
+                  type="number"
+                  min={1}
+                  max={999}
+                  step={1}
+                  value={attemptNumber}
+                  onChange={(event) =>
+                    setAttemptNumber(
+                      event.target.value === ''
+                        ? 0
+                        : Number(event.target.value),
+                    )
+                  }
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--brand)]"
+                />
+              </div>
+
+              {invalidStage1Attempt ? (
+                <p className="rounded-lg bg-[var(--error-soft)] p-3 text-sm text-[var(--error)]">
+                  Enter a valid attempt number between 1 and 999.
+                </p>
+              ) : logLoading ? (
+                <p className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
+                  Loading sandbox log...
+                </p>
+              ) : logError ? (
+                <p className="rounded-xl bg-[var(--error-soft)] p-4 text-sm text-[var(--error)]">
+                  {logError}
+                </p>
+              ) : logContent ? (
+                <pre className="max-h-[600px] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-[#20252D] p-4 font-mono text-xs leading-6 text-gray-100">
+                  {logContent}
+                </pre>
+              ) : (
+                <p className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
+                  No log content is available for this attempt.
+                </p>
+              )}
+            </section>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('toml')}
+            className="text-sm font-medium text-[var(--brand)] hover:underline"
+          >
+            Back to task summary
+          </button>
+        </div>
+      )
+    }
+
+    if (taskError?.taskId === taskId) {
       return (
         <div className="rounded-2xl border border-[var(--error)]/20 bg-[var(--error-soft)] p-5">
           <h3 className="font-semibold text-[var(--error)]">
@@ -325,14 +637,18 @@ export default function TaskInspector({
   }
 
   const data = loadedTask.data
+  const displayedValidations = validationResult ?? data.validations
 
-  const hasMutantIds = data.validations.some(
+  const hasMutantIds = displayedValidations.some(
     (validation) => validation.mutant_id !== null,
   )
 
-  const hasValidationLogs = data.validations.some(
+  const hasValidationLogs = displayedValidations.some(
     (validation) => validation.log_path,
   )
+
+  const acceptedCount =
+    validationResult?.filter((validation) => validation.accepted).length ?? 0
 
   return (
     <div className="space-y-5">
@@ -343,25 +659,95 @@ export default function TaskInspector({
             <p className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
               Task details
             </p>
+
             <h2 className="mt-2 text-xl font-semibold text-[var(--text)]">
               {task.title}
             </h2>
-            <p className="mt-2 break-all font-mono text-xs text-[var(--text-muted)]">
-              {task.task_id}
-            </p>
+
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <p className="break-all font-mono text-xs text-[var(--text-muted)]">
+                {taskId}
+              </p>
+
+              <button
+                type="button"
+                onClick={handleCopyTaskId}
+                className="rounded-lg border border-[var(--border)] px-3 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-muted)]"
+              >
+                Copy ID
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-full bg-[var(--surface-muted)] px-3 py-1.5 text-xs font-medium capitalize text-[var(--text)]">
               {task.difficulty}
             </span>
+
             <span
               className={`rounded-full px-3 py-1.5 text-xs font-medium ${getStatusStyle(task.status)}`}
             >
               {formatStatus(task.status)}
             </span>
+
+            <button
+              type="button"
+              onClick={handleExportTask}
+              disabled={isExporting}
+              className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isExporting ? 'Exporting...' : 'Download ZIP'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRerunValidation}
+              disabled={isValidating}
+              className="rounded-lg bg-[var(--brand)] px-3 py-2 text-sm font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isValidating ? 'Running...' : 'Re-run Harbor'}
+            </button>
           </div>
         </div>
+
+        {actionError && (
+          <p className="mt-4 rounded-lg bg-[var(--error-soft)] p-3 text-sm text-[var(--error)]">
+            {actionError}
+          </p>
+        )}
+
+        {actionMessage && (
+          <p className="mt-4 rounded-lg bg-[var(--success-soft)] p-3 text-sm text-[var(--success)]">
+            {actionMessage}
+          </p>
+        )}
+
+        {validationResult !== null && (
+          <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4">
+            <h3 className="font-semibold text-[var(--text)]">
+              Latest validation run
+            </h3>
+
+            {validationResult.length === 0 ? (
+              <p className="mt-2 text-sm text-[var(--text-muted)]">
+                The request completed, but no validation outcomes were returned.
+              </p>
+            ) : (
+              <div className="mt-3 flex flex-wrap gap-4 text-sm">
+                <p className="text-[var(--text)]">
+                  Total outcomes: <strong>{validationResult.length}</strong>
+                </p>
+                <p className="text-[var(--success)]">
+                  Accepted: <strong>{acceptedCount}</strong>
+                </p>
+                <p className="text-[var(--error)]">
+                  Not accepted:{' '}
+                  <strong>{validationResult.length - acceptedCount}</strong>
+                </p>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="my-5 border-t border-[var(--border)]" />
 
@@ -507,12 +893,10 @@ export default function TaskInspector({
                 </div>
               ) : logError ? (
                 <div className="rounded-xl border border-[var(--error)]/20 bg-[var(--error-soft)] p-4">
-                  <p className="text-sm text-[var(--error)]">
-                    {logError}
-                  </p>
+                  <p className="text-sm text-[var(--error)]">{logError}</p>
                 </div>
               ) : logContent ? (
-                <pre className="max-h-[600px] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-[#20252D] p-4 font-mono text-xs leading-6 text-gray-100">
+                <pre className="max-h-[650px] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4 font-mono text-xs leading-6 text-[var(--text)]">
                   {logContent}
                 </pre>
               ) : (
@@ -532,7 +916,7 @@ export default function TaskInspector({
                 </p>
               </div>
 
-              {data.validations.length === 0 ? (
+              {displayedValidations.length === 0 ? (
                 <div className="rounded-xl bg-[var(--surface-muted)] p-5 text-sm text-[var(--text-muted)]">
                   No validation results are available for this task yet.
                 </div>
@@ -555,7 +939,7 @@ export default function TaskInspector({
                     </thead>
 
                     <tbody className="divide-y divide-[var(--border)]">
-                      {data.validations.map((validation, index) => (
+                      {displayedValidations.map((validation, index) => (
                         <tr
                           key={`${validation.mode}-${validation.mutant_id ?? index}`}
                           className="text-[var(--text)]"
@@ -593,7 +977,9 @@ export default function TaskInspector({
                                   : 'bg-[var(--error-soft)] text-[var(--error)]'
                               }`}
                             >
-                              {validation.accepted ? 'Accepted' : 'Not accepted'}
+                              {validation.accepted
+                                ? 'Accepted'
+                                : 'Not accepted'}
                             </span>
                           </td>
                         </tr>
@@ -609,7 +995,7 @@ export default function TaskInspector({
                     Validation log paths
                   </h4>
                   <div className="space-y-2">
-                    {data.validations
+                    {displayedValidations
                       .filter((validation) => validation.log_path)
                       .map((validation, index) => (
                         <div
@@ -638,9 +1024,37 @@ export default function TaskInspector({
                   Task content provided by the Task Factory.
                 </p>
               </div>
-              <pre className="max-h-[650px] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4 font-mono text-xs leading-6 text-[var(--text)]">
-                {getTabContent(activeTab, data) || 'No content available.'}
-              </pre>
+              {activeTab === 'instructions' ? (
+                <div className="prose prose-invert max-w-none text-sm">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    {data.instruction_md || 'No instructions available.'}
+                  </ReactMarkdown>
+                </div>
+              ) : activeTab === 'solution' ? (
+                (() => {
+                  const parsedPatch = parseUnifiedPatch(data.solution_patch)
+
+                  return parsedPatch ? (
+                    <div className="max-h-[650px] overflow-auto rounded-lg border border-slate-700">
+                      <DiffViewer
+                        oldValue={parsedPatch.oldValue}
+                        newValue={parsedPatch.newValue}
+                        splitView={true}
+                        showDiffOnly={false}
+                      />
+                    </div>
+                  ) : (
+                    <pre className="max-h-[650px] overflow-auto whitespace-pre-wrap break-words">
+                      {getTabContent(activeTab, data) || 'No content available.'}
+                    </pre>
+                  )
+                })()
+              ) : (
+                <pre className="max-h-[650px] overflow-auto whitespace-pre-wrap break-words">
+                  {getTabContent(activeTab, data) || 'No content available.'}
+                </pre>
+              )}
+
             </div>
           )}
         </div>
@@ -713,6 +1127,137 @@ export default function TaskInspector({
           {data.package_path ?? 'No package available.'}
         </p>
       </section>
+    </div>
+  )
+}
+
+export default function TaskInspector({
+  task,
+  tasks,
+  isLoading,
+  error,
+  onRefresh,
+  onSelectTask,
+}: TaskInspectorProps) {
+  return (
+    <div className="grid min-w-0 gap-5 lg:grid-cols-[280px_minmax(0,1fr)]">
+      {/* Left: Task List */}
+      <aside className="h-fit overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] p-4">
+          <div>
+            <h2 className="font-semibold text-[var(--text)]">
+              Tasks
+            </h2>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              {tasks.length} tasks available
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={isLoading}
+            className="rounded-lg border border-[var(--border)] px-3 py-2 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] disabled:opacity-50"
+          >
+            {isLoading ? 'Loading...' : 'Refresh'}
+          </button>
+        </div>
+
+        {isLoading && tasks.length === 0 ? (
+          <div className="space-y-3 p-4">
+            {Array.from({ length: 3 }).map((_, index) => (
+              <div
+                key={index}
+                className="animate-pulse rounded-xl bg-[var(--surface-muted)] p-4"
+              >
+                <div className="h-3 w-2/3 rounded bg-[var(--border)]" />
+                <div className="mt-3 h-3 w-1/3 rounded bg-[var(--border)]" />
+              </div>
+            ))}
+          </div>
+        ) : error && tasks.length === 0 ? (
+          <div className="p-4">
+            <p className="text-sm text-[var(--error)]">{error}</p>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="mt-3 text-sm font-semibold text-[var(--brand)] hover:underline"
+            >
+              Try again
+            </button>
+          </div>
+        ) : tasks.length === 0 ? (
+          <p className="p-4 text-sm leading-6 text-[var(--text-muted)]">
+            No tasks are available yet. Tasks will appear here after a
+            pipeline run.
+          </p>
+        ) : (
+          <div className="max-h-[680px] space-y-2 overflow-y-auto p-3">
+            {tasks.map((item) => {
+              const isSelected = item.task_id === task?.task_id
+
+              return (
+                <button
+                  key={item.task_id}
+                  type="button"
+                  onClick={() => onSelectTask(item)}
+                  aria-pressed={isSelected}
+                  className={`w-full rounded-xl border p-3 text-left transition ${
+                    isSelected
+                      ? 'border-[var(--brand)] bg-[var(--brand-soft)]'
+                      : 'border-[var(--border)] hover:border-[var(--brand)]/50 hover:bg-[var(--surface-muted)]'
+                  }`}
+                >
+                  <p className="break-all font-mono text-[11px] text-[var(--text-muted)]">
+                    {item.task_id}
+                  </p>
+
+                  <p className="mt-2 line-clamp-2 text-sm font-semibold text-[var(--text)]">
+                    {item.title}
+                  </p>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <span className="rounded-md bg-[var(--surface-muted)] px-2 py-1 text-[11px] text-[var(--text-muted)]">
+                      {item.axis}
+                    </span>
+
+                    <span
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium ${getStatusStyle(item.status)}`}
+                    >
+                      {formatStatus(item.status)}
+                    </span>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </aside>
+
+      {/* Right: Selected Task Details */}
+      <main className="min-w-0">
+        {error && tasks.length > 0 && (
+          <p className="mb-4 rounded-xl bg-[var(--error-soft)] p-3 text-sm text-[var(--error)]">
+            Could not refresh the task list: {error}
+          </p>
+        )}
+
+        {task ? (
+          <TaskInspectorContent key={task.task_id} task={task} />
+        ) : (
+          <div className="flex min-h-[320px] items-center justify-center rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+            <div className="max-w-sm">
+              <h3 className="text-base font-semibold text-[var(--text)]">
+                No task selected
+              </h3>
+              <p className="mt-2 text-sm leading-6 text-[var(--text-muted)]">
+                Select a task from the list to view its details and
+                validation evidence.
+              </p>
+            </div>
+          </div>
+        )}
+      </main>
     </div>
   )
 }

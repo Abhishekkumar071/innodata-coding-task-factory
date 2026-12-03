@@ -1,17 +1,21 @@
-
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   createRun,
   getRun,
+  getRuns,
   getHealth,
+  getTasks,
   DEFAULT_BASE_COMMIT,
   subscribeToRunEvents,
+  ApiRequestError,
 } from '../../services/api'
 import type {
   PipelineEvent,
   PipelineStage,
   TaskAxis,
+  TaskSummary,
+  RunSummary,
 } from '../../types/api'
 
 const REPOSITORY = 'pallets/click'
@@ -33,6 +37,15 @@ type DisplayStage =
   | 'package'
   | 'harbor_nop'
   | 'harbor_oracle'
+
+type TaskLaneProgress = {
+  stage: DisplayStage | null
+  message: string
+  status: string
+  error: string
+  accepted: boolean | null
+  reward: number | null
+}
 
 const pipelineStages: {
   value: DisplayStage
@@ -75,7 +88,13 @@ function mapPipelineEvent(
   }
 }
 
-export default function PipelineRunner() {
+    type PipelineRunnerProps = {
+      onRunComplete?: () => void
+    }
+
+    export default function PipelineRunner({
+      onRunComplete,
+    }: PipelineRunnerProps) {
   const [baseCommit, setBaseCommit] = useState(DEFAULT_BASE_COMMIT)
   const [count, setCount] = useState(5)
   const [axes, setAxes] = useState<TaskAxis[]>(
@@ -84,17 +103,145 @@ export default function PipelineRunner() {
   const [runHarbor, setRunHarbor] = useState(true)
 
   const [isRunning, setIsRunning] = useState(false)
+  const [runStartedAt, setRunStartedAt] = useState<string | null>(null)
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+  const [isRestoringRun, setIsRestoringRun] = useState(true)
   const [activeStage, setActiveStage] = useState(-1)
   const [completedStages, setCompletedStages] = useState<
     DisplayStage[]
   >([])
-
+  const [baselinePassToPass, setBaselinePassToPass] =
+    useState<number | null>(null)
+  const [baselineExcluded, setBaselineExcluded] =
+  useState<string | null>(null)
   const [error, setError] = useState('')
   const [connectionWarning, setConnectionWarning] = useState('')
   const [isCompleted, setIsCompleted] = useState(false)
   const [runId, setRunId] = useState('')
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [latestMessage, setLatestMessage] = useState('')
+  const [tasks, setTasks] = useState<TaskSummary[]>([])
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([])
+  const [isLoadingTasks, setIsLoadingTasks] = useState(false)
+  const [taskProgress, setTaskProgress] = useState<Record<string, TaskLaneProgress>>({})
+  const [activityEvents, setActivityEvents] = useState<PipelineEvent[]>([])
+  const [isActivityFeedOpen, setIsActivityFeedOpen] = useState(false)
+  const [recentRuns, setRecentRuns] = useState<RunSummary[]>([])
+  const [isLoadingRecentRuns, setIsLoadingRecentRuns] = useState(true)
+  const isRunTerminalRef = useRef(false)
+
+
+  // Calculate elapsed time while a pipeline is running.
+  useEffect(() => {
+    if (!isRunning || !runStartedAt) {
+      return
+    }
+
+    const updateElapsedTime = () => {
+      const elapsed = Math.floor(
+        (Date.now() - new Date(runStartedAt).getTime()) / 1000
+      )
+
+      setElapsedSeconds(Math.max(0, elapsed))
+    }
+
+    updateElapsedTime()
+
+    const intervalId = window.setInterval(updateElapsedTime, 1000)
+
+    return () => {
+      window.clearInterval(intervalId)
+    }
+  }, [isRunning, runStartedAt])
+
+  // Restore an existing queued or running pipeline.
+  const restoreActiveRun = useCallback(async () => {
+    const runs = await getRuns()
+
+    const activeRun = runs
+      .filter(
+        (run) =>
+          run.status === 'queued' || run.status === 'running'
+      )
+      .sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() -
+          new Date(a.created_at).getTime()
+      )[0]
+
+    if (!activeRun) {
+      return false
+    }
+
+    setRunId(activeRun.run_id)
+    setActiveRunId(activeRun.run_id)
+    setRunStartedAt(activeRun.created_at)
+    setElapsedSeconds(0)
+    isRunTerminalRef.current = false
+    setIsRunning(true)
+    setIsCompleted(false)
+    setActiveStage(-1)
+    setCompletedStages([])
+    setError('')
+    setConnectionWarning('')
+    setLatestMessage('Reconnected to your active pipeline run.')
+        // Restore tasks belonging to the active run.
+    try {
+      const runTasks = await getTasks(activeRun.run_id)
+
+      setTasks(runTasks)
+      setSelectedTaskIds(
+        runTasks.map((task) => task.task_id)
+      )
+    } catch {
+      setTasks([])
+      setSelectedTaskIds([])
+    }
+    return true
+  }, [])
+
+  // Load tasks belonging to the current pipeline run.
+  const loadRunTasks = useCallback(async (currentRunId: string) => {
+    setIsLoadingTasks(true)
+
+    try {
+      const runTasks = await getTasks(currentRunId)
+      setTasks(runTasks)
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load generated tasks.'
+      )
+    } finally {
+      setIsLoadingTasks(false)
+    }
+  }, [])
+
+  // Load recent pipeline runs.
+  const loadRecentRuns = useCallback(async () => {
+    setIsLoadingRecentRuns(true)
+    try {
+      const runs = await getRuns()
+
+      const sortedRuns = [...runs].sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() -
+          new Date(a.created_at).getTime()
+      )
+
+      setRecentRuns(sortedRuns.slice(0, 5))
+    } catch {
+      setRecentRuns([])
+    } finally {
+      setIsLoadingRecentRuns(false)
+    }
+  }, [])
+
+  // Load recent runs when the Pipeline Runner opens.
+  useEffect(() => {
+    void Promise.resolve().then(() => loadRecentRuns())
+  }, [loadRecentRuns])
 
   // Load the pinned commit from backend health information.
   useEffect(() => {
@@ -127,6 +274,33 @@ export default function PipelineRunner() {
     }
   }, [])
 
+  // Check for an active run when the page loads.
+  useEffect(() => {
+    let cancelled = false
+
+    const checkForActiveRun = async () => {
+      try {
+        await restoreActiveRun()
+        } catch {
+          if (!cancelled) {
+            setConnectionWarning(
+              'Unable to check for an active run. You can retry by refreshing the page.'
+            )
+          }
+        } finally {
+        if (!cancelled) {
+          setIsRestoringRun(false)
+        }
+      }
+    }
+
+    void checkForActiveRun()
+
+    return () => {
+      cancelled = true
+    }
+  }, [restoreActiveRun])
+
   const visibleStages = pipelineStages.filter(
     (stage) =>
       runHarbor ||
@@ -153,67 +327,239 @@ export default function PipelineRunner() {
     setConnectionWarning('')
     setLatestMessage('')
   }
+// Handle V2 pipeline events using documented SSE messages.
+const handlePipelineEvent = useCallback(
+  (event: PipelineEvent) => {
+    setActivityEvents((current) => {
+      if (
+        current.some(
+          (item) =>
+            item.run_id === event.run_id &&
+            item.seq === event.seq
+        )
+      ) {
+        return current
+      }
 
-  // Handle V2 pipeline events, including the final run event.
-  const handlePipelineEvent = useCallback(
-    (event: PipelineEvent) => {
-      setLatestMessage(event.message)
-      setConnectionWarning('')
+      return [...current, event].slice(-100)
+    })
 
-      if (event.stage === 'run') {
-        const finalMessage = event.message.toLowerCase()
+    setLatestMessage(event.message)
+    setConnectionWarning('')
+    const message = event.message.toLowerCase()
+    const eventStatus =
+      typeof event.data.status === 'string'
+        ? event.data.status.toLowerCase()
+        : ''
 
-        if (finalMessage === 'completed') {
-          setCompletedStages(
-            pipelineStages
-              .filter(
-                (stage) =>
-                  runHarbor ||
-                  (stage.value !== 'harbor_nop' &&
-                    stage.value !== 'harbor_oracle')
-              )
-              .map((stage) => stage.value)
+    if (event.stage === 'run') {
+      if (message === 'started') {
+        setIsRunning(true)
+        setIsCompleted(false)
+        setError('')
+        return
+      }
+
+      if (message === 'using backup blueprints') {
+        const backups = event.data.backups
+
+        if (Array.isArray(backups)) {
+          const backupIds = backups.filter(
+            (item): item is string => typeof item === 'string'
           )
 
-          setActiveStage(-1)
-          setIsRunning(false)
-          setIsCompleted(true)
-          setError('')
-          setLatestMessage('Pipeline completed.')
-          setActiveRunId(null)
-        } else if (finalMessage === 'failed') {
-          setError(
-            'The backend reported that this pipeline run failed.'
+          setSelectedTaskIds((current) =>
+            [...new Set([...current, ...backupIds])]
           )
-          setIsRunning(false)
-          setIsCompleted(false)
-          setActiveStage(-1)
-          setActiveRunId(null)
+
+          void loadRunTasks(event.run_id)
         }
 
         return
       }
 
-      const displayStage = mapPipelineEvent(event.stage)
+      if (message === 'completed') {
+        isRunTerminalRef.current = true
+        setCompletedStages(
+          pipelineStages
+            .filter(
+              (stage) =>
+                runHarbor ||
+                (stage.value !== 'harbor_nop' &&
+                  stage.value !== 'harbor_oracle')
+            )
+            .map((stage) => stage.value)
+        )
 
-      if (!displayStage) {
-        return
+        setActiveStage(-1)
+        setIsRunning(false)
+        setIsCompleted(true)
+        setError('')
+        setLatestMessage('Pipeline completed.')
+        setActiveRunId(null)
+        onRunComplete?.()
+        void loadRecentRuns()
+      } else if (message === 'failed') {
+        isRunTerminalRef.current = true
+        const eventError = event.data.error
+        setError(
+          typeof eventError === 'string'
+            ? eventError
+            : 'The backend reported that this pipeline run failed.'
+        )
+        setConnectionWarning('')
+        setIsRunning(false)
+        setIsCompleted(false)
+        setActiveStage(-1)
+        setActiveRunId(null)
+        void loadRecentRuns()
       }
 
-      const stageIndex = pipelineStages.findIndex(
-        (stage) => stage.value === displayStage
+      return
+    }
+
+    const displayStage = mapPipelineEvent(event.stage)
+
+    if (!displayStage) {
+      return
+    }
+
+    const stageIndex = pipelineStages.findIndex(
+      (stage) => stage.value === displayStage
+    )
+
+    setActiveStage(stageIndex)
+
+    // Track task-specific events independently.
+    if (event.task_id) {
+      const eventError = event.data.error
+      const isTaskError =
+        event.level === 'error' ||
+        eventStatus === 'failed' ||
+        eventStatus === 'error'
+
+      const statusFromEvent =
+        typeof event.data.status === 'string'
+          ? event.data.status
+          : ''
+
+      const acceptedFromEvent =
+        typeof event.data.accepted === 'boolean'
+          ? event.data.accepted
+          : null
+
+      const rewardFromEvent =
+        typeof event.data.reward === 'number'
+          ? event.data.reward
+          : null
+
+      setTaskProgress((current) => {
+        const previous = current[event.task_id!] ?? {
+          stage: null,
+          message: '',
+          status: '',
+          error: '',
+          accepted: null,
+          reward: null,
+        }
+
+        return {
+          ...current,
+          [event.task_id!]: {
+            stage: displayStage,
+            message: event.message,
+            status: isTaskError
+              ? statusFromEvent || 'failed'
+              : statusFromEvent || previous.status,
+            error: isTaskError
+              ? typeof eventError === 'string'
+                ? eventError
+                : event.message
+              : previous.error,
+            accepted:
+              acceptedFromEvent ?? previous.accepted,
+            reward: rewardFromEvent ?? previous.reward,
+          },
+        }
+      })
+
+      return
+    }
+
+    // Shared pipeline errors remain separate from task errors.
+    if (
+      event.level === 'error' ||
+      eventStatus === 'failed' ||
+      eventStatus === 'error'
+    ) {
+      const eventError = event.data.error
+      setError(
+        typeof eventError === 'string'
+          ? eventError
+          : event.message
       )
+      return
+    }
 
-      setActiveStage(stageIndex)
+    // Shared steps have specific documented completion messages.
+    const sharedStepCompleted =
+      (event.stage === 'analyze' &&
+        message === 'repository analyzed') ||
+      (event.stage === 'baseline' &&
+        message === 'baseline collected') ||
+      (event.stage === 'ideate' &&
+        message === 'blueprints selected')
 
+    if (sharedStepCompleted) {
       setCompletedStages((current) =>
         current.includes(displayStage)
           ? current
           : [...current, displayStage]
       )
-    },
-    [runHarbor]
-  )
+    }
+
+        if (
+      event.stage === 'baseline' &&
+      message === 'baseline collected'
+    ) {
+      const passToPass = event.data.pass_to_pass
+
+      if (typeof passToPass === 'number') {
+        setBaselinePassToPass(passToPass)
+      }
+
+      const excluded = event.data.excluded
+
+      if (excluded !== undefined) {
+        setBaselineExcluded(
+          typeof excluded === 'string'
+            ? excluded
+            : JSON.stringify(excluded)
+        )
+      }
+    }
+
+    // Load tasks after the backend selects blueprints.
+    if (
+      event.stage === 'ideate' &&
+      message === 'blueprints selected'
+    ) {
+      const selected = event.data.selected
+
+      if (Array.isArray(selected)) {
+        const taskIds = selected.filter(
+          (item): item is string => typeof item === 'string'
+        )
+
+        setSelectedTaskIds(taskIds)
+        void loadRunTasks(event.run_id)
+      }
+    }
+  },
+  [runHarbor, loadRunTasks, loadRecentRuns, onRunComplete]
+)
+
+
 
   // Subscribe to live Server-Sent Events.
   useEffect(() => {
@@ -225,9 +571,11 @@ export default function PipelineRunner() {
       activeRunId,
       handlePipelineEvent,
       () => {
+      if (!isRunTerminalRef.current) {
         setConnectionWarning(
           'Live connection interrupted. Waiting for reconnection...'
-        )
+          )
+        }
       },
       runHarbor
     )
@@ -261,6 +609,7 @@ export default function PipelineRunner() {
         }
 
         if (run.status === 'completed') {
+          isRunTerminalRef.current = true
           const finishedStages = pipelineStages
             .filter(
               (stage) =>
@@ -278,15 +627,20 @@ export default function PipelineRunner() {
           setConnectionWarning('')
           setLatestMessage('Pipeline completed.')
           setActiveRunId(null)
+          void loadRecentRuns()
+          onRunComplete?.()
         } else if (run.status === 'failed') {
+          isRunTerminalRef.current = true
           setError(
             run.error ||
               'The backend reported that this pipeline run failed.'
           )
+          setConnectionWarning('')
           setIsRunning(false)
           setIsCompleted(false)
           setActiveStage(-1)
           setActiveRunId(null)
+          void loadRecentRuns()
         } else {
           setConnectionWarning('')
         }
@@ -311,7 +665,7 @@ export default function PipelineRunner() {
       cancelled = true
       window.clearInterval(intervalId)
     }
-  }, [activeRunId, runHarbor])
+  }, [activeRunId, runHarbor, onRunComplete, loadRecentRuns])
 
   // Start a pipeline run through the V2 backend API.
   const startPipeline = async (
@@ -322,6 +676,10 @@ export default function PipelineRunner() {
     setError('')
     setConnectionWarning('')
     setLatestMessage('')
+
+    if (isRestoringRun || isRunning) {
+      return
+    }
 
     if (!/^[a-fA-F0-9]{40}$/.test(baseCommit.trim())) {
       setError('Please enter a valid 40-character Git commit SHA.')
@@ -342,17 +700,27 @@ export default function PipelineRunner() {
       return
     }
 
+    isRunTerminalRef.current = false
     setIsRunning(true)
+    setRunStartedAt(new Date().toISOString())
+    setElapsedSeconds(0)
     setIsCompleted(false)
     setActiveStage(-1)
     setCompletedStages([])
     setRunId('')
     setActiveRunId(null)
+    setTasks([])
+    setSelectedTaskIds([])
+    setIsLoadingTasks(false)
+    setActivityEvents([])
+    setTaskProgress({})
+    setBaselinePassToPass(null)
+    setBaselineExcluded(null)
 
     try {
       const response = await createRun({
         repo: REPOSITORY,
-        base_commit: baseCommit.trim(),
+        base_commit: baseCommit.trim().toLowerCase(),
         count,
         axes,
         run_harbor: runHarbor,
@@ -363,6 +731,32 @@ export default function PipelineRunner() {
       setActiveRunId(response.run_id)
       setLatestMessage('Pipeline run queued successfully.')
     } catch (err) {
+      // If the backend reports an existing active run (409),
+      // attach to that run instead of leaving the form blocked.
+      if (
+        err instanceof ApiRequestError &&
+        err.statusCode === 409
+      ) {
+        try {
+          const attached = await restoreActiveRun()
+
+          if (attached) {
+            return
+          }
+
+          setError(
+            'An active run already exists, but it could not be found. Please refresh and try again.'
+          )
+        } catch {
+          setError(
+            'An active run already exists, but its status could not be loaded. Please refresh and try again.'
+          )
+        }
+
+        setIsRunning(false)
+        return
+      }
+
       setIsRunning(false)
 
       setError(
@@ -376,6 +770,8 @@ export default function PipelineRunner() {
   const progress = Math.round(
     (completedStages.length / totalStages) * 100
   )
+
+  const formDisabled = isRunning || isRestoringRun
 
   return (
     <section className="space-y-6">
@@ -449,6 +845,24 @@ export default function PipelineRunner() {
             </div>
           </div>
 
+          {isRestoringRun && (
+            <div
+              role="status"
+              className="mb-4 rounded-xl border border-border bg-surface-muted p-3 text-sm text-text-muted"
+            >
+              Checking for an active pipeline run...
+            </div>
+          )}
+
+          {isRunning && activeRunId && (
+            <div
+              role="status"
+              className="mb-4 rounded-xl border border-running/20 bg-running-soft p-3 text-sm text-running"
+            >
+              An active run is connected. Its progress is shown here.
+            </div>
+          )}
+
           <div className="space-y-5">
             {/* Repository */}
             <div>
@@ -479,7 +893,7 @@ export default function PipelineRunner() {
                 value={baseCommit}
                 onChange={(event) => setBaseCommit(event.target.value)}
                 placeholder="Enter the pinned 40-character commit SHA"
-                disabled={isRunning}
+                disabled={formDisabled}
                 className={`${inputClass} font-mono`}
               />
               <p className="mt-2 text-xs leading-5 text-text-muted">
@@ -505,7 +919,7 @@ export default function PipelineRunner() {
                 step={1}
                 value={count}
                 onChange={(event) => setCount(Number(event.target.value))}
-                disabled={isRunning}
+                disabled={formDisabled}
                 className="h-2 w-full cursor-pointer accent-brand disabled:cursor-not-allowed"
               />
               <div className="mt-2 flex justify-between text-xs text-text-muted">
@@ -538,7 +952,7 @@ export default function PipelineRunner() {
                     <label
                       key={axis.value}
                       className={`flex items-center gap-3 rounded-xl border p-3 transition ${
-                        isRunning
+                        formDisabled
                           ? 'cursor-not-allowed opacity-60'
                           : 'cursor-pointer'
                       } ${
@@ -551,7 +965,7 @@ export default function PipelineRunner() {
                         type="checkbox"
                         checked={selected}
                         onChange={() => toggleAxis(axis.value)}
-                        disabled={isRunning}
+                        disabled={formDisabled}
                         className="h-4 w-4 shrink-0 accent-brand"
                       />
                       <span
@@ -570,7 +984,7 @@ export default function PipelineRunner() {
             {/* Harbor Validation */}
             <label
               className={`flex items-start gap-3 rounded-xl border p-4 transition ${
-                isRunning
+                formDisabled
                   ? 'cursor-not-allowed opacity-60'
                   : 'cursor-pointer'
               } ${
@@ -585,7 +999,7 @@ export default function PipelineRunner() {
                 onChange={(event) =>
                   handleHarborChange(event.target.checked)
                 }
-                disabled={isRunning}
+                disabled={formDisabled}
                 className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
               />
               <span className="min-w-0 flex-1">
@@ -615,13 +1029,15 @@ export default function PipelineRunner() {
             {/* Submit */}
             <button
               type="submit"
-              disabled={isRunning}
+              disabled={formDisabled}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand px-4 py-3.5 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-hover active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {isRunning ? (
+              {isRestoringRun ? (
+                'Checking for an active run...'
+              ) : isRunning ? (
                 <>
                   <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                  Generating tasks...
+                  Run in progress...
                 </>
               ) : (
                 <>
@@ -646,7 +1062,10 @@ export default function PipelineRunner() {
         </form>
 
         {/* Pipeline Progress */}
-        <div className={`${cardClass} xl:sticky xl:top-28`}>
+        <div
+          className={`${cardClass} xl:sticky xl:top-28`}
+          aria-live="polite"
+        >
           <div className="mb-6 flex items-start justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
@@ -733,6 +1152,18 @@ export default function PipelineRunner() {
             <p className="mt-3 text-xs text-text-muted">
               {completedStages.length} of {totalStages} stages completed
             </p>
+            {runStartedAt && (
+              <div className="mt-3 flex items-center justify-between border-t border-border pt-3">
+                <span className="text-sm font-medium text-text">
+                  Elapsed time
+                </span>
+                <span className="font-mono text-sm font-semibold text-text">
+                  {String(Math.floor(elapsedSeconds / 3600)).padStart(2, '0')}:
+                  {String(Math.floor((elapsedSeconds % 3600) / 60)).padStart(2, '0')}:
+                  {String(elapsedSeconds % 60).padStart(2, '0')}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Connection Warning */}
@@ -753,6 +1184,97 @@ export default function PipelineRunner() {
               </p>
             </div>
           )}
+
+          {/* Activity Feed */}
+          <div className="mt-6 rounded-xl border border-border">
+            <button
+              type="button"
+              onClick={() => setIsActivityFeedOpen((current) => !current)}
+              aria-expanded={isActivityFeedOpen}
+              className="flex w-full items-center justify-between gap-3 p-4 text-left"
+            >
+              <div>
+                <h3 className="text-sm font-semibold text-text">
+                  Activity Feed
+                </h3>
+                <p className="mt-1 text-xs text-text-muted">
+                  Live pipeline events and updates
+                </p>
+              </div>
+
+              <span className="flex items-center gap-2 text-xs text-text-muted">
+                {activityEvents.length} events
+                <span aria-hidden="true">
+                  {isActivityFeedOpen ? '−' : '+'}
+                </span>
+              </span>
+            </button>
+
+            {isActivityFeedOpen && (
+              <div className="max-h-80 space-y-3 overflow-y-auto border-t border-border p-4">
+                {activityEvents.length === 0 ? (
+                  <p className="text-xs text-text-muted">
+                    No activity events yet. Events will appear here when the pipeline starts.
+                  </p>
+                ) : (
+                  [...activityEvents].reverse().map((event) => (
+                    <div
+                      key={`${event.run_id}-${event.seq}`}
+                      className="flex gap-3 border-b border-border pb-3 last:border-0 last:pb-0"
+                    >
+                      <span
+                        className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
+                          event.level === 'error'
+                            ? 'bg-error'
+                            : event.level === 'warn'
+                              ? 'bg-warning'
+                              : 'bg-brand'
+                        }`}
+                      />
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-text">
+                            {event.stage}
+                          </span>
+                          <span className="text-xs text-text-muted">
+                            {event.level}
+                          </span>
+                          <span className="ml-auto text-xs text-text-muted">
+                            {new Date(event.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+
+                        <p className="mt-1 break-words text-xs leading-5 text-text-muted">
+                          {event.message}
+                        </p>
+                        {event.level === 'error' && (
+                          <div className="mt-2 rounded-lg border border-error/20 bg-error-soft p-2">
+                            {typeof event.data.error === 'string' && (
+                              <p className="break-words text-xs font-medium text-error">
+                                Error: {event.data.error}
+                              </p>
+                            )}
+
+                            {typeof event.data.status === 'string' && (
+                              <p className="mt-1 text-xs text-error">
+                                Status: {event.data.status}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                        {event.task_id && (
+                          <p className="mt-1 break-all font-mono text-xs text-text-muted">
+                            Task: {event.task_id}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Pipeline Stages */}
           <div className="mt-7">
@@ -820,12 +1342,150 @@ export default function PipelineRunner() {
                             ? 'In progress'
                             : 'Waiting'}
                       </p>
+                        {stage.value === 'baseline' &&
+                          isDone &&
+                          (baselinePassToPass !== null ||
+                            baselineExcluded !== null) && (
+                            <div className="mt-3 rounded-lg border border-border bg-surface-muted p-3">
+                              {baselinePassToPass !== null && (
+                                <p className="text-xs text-text">
+                                  Pass-to-pass tests: {' '}
+                                  <span className="font-semibold">
+                                    {baselinePassToPass}
+                                  </span>
+                                </p>
+                              )}
+
+                              {baselineExcluded !== null && (
+                                <p className="mt-1 break-words text-xs text-text-muted">
+                                  Excluded: {baselineExcluded}
+                                </p>
+                              )}
+                            </div>
+                          )}
                     </div>
                   </div>
                 )
               })}
             </div>
           </div>
+          {/* Task Swimlanes */}
+          {(selectedTaskIds.length > 0 || isLoadingTasks) && (
+            <div className="mt-7">
+              <div className="mb-4 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-text">
+                  Generated Tasks
+                </h3>
+                <span className="text-xs text-text-muted">
+                  {selectedTaskIds.length} selected
+                </span>
+              </div>
+              {isLoadingTasks && (
+                <p className="mb-3 text-xs text-text-muted">
+                  Loading task details...
+                </p>
+              )}
+              <div className="space-y-3">
+                {selectedTaskIds.map((taskId) => {
+                  const task = tasks.find(
+                    (item) => item.task_id === taskId
+                  )
+                  const progress = taskProgress[taskId]
+                  return (
+                  <div
+                    key={taskId}
+                    className={`rounded-xl border p-4 ${
+                      progress?.error
+                        ? 'border-error/40 bg-error-soft'
+                        : 'border-border bg-surface-muted'
+                    }`}
+                  >
+                    <p className="break-all font-mono text-xs font-semibold text-text">
+                      {taskId}
+                    </p>
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <span className="text-xs text-text-muted">
+                        Task status
+                      </span>
+                      <span className="rounded-full bg-neutral-soft px-2.5 py-1 text-xs font-semibold text-neutral">
+                        {progress?.status || task?.status || 'Awaiting task details'}
+                      </span>
+                    </div>
+
+                    {progress && (
+                      <div className="mt-3 space-y-2 border-t border-border pt-3">
+                        {progress.stage && (
+                          <p className="text-xs text-text-muted">
+                            Current stage: <span className="font-medium text-text">{progress.stage}</span>
+                          </p>
+                        )}
+
+                        {progress.message && (
+                          <>
+                            {(progress.message.startsWith('generation ') ||
+                              progress.message.startsWith('LLM reply') ||
+                              progress.message.startsWith('host guards') ||
+                              progress.message.startsWith('revising instruction only') ||
+                              progress.message.startsWith('instruction revision') ||
+                              progress.message.startsWith('instruction/package guards')) && (
+                              <span className="inline-flex rounded-full bg-brand-soft px-2.5 py-1 text-xs font-semibold text-brand">
+                                Write task
+                              </span>
+                            )}
+
+                            {(progress.message.startsWith('Stage 1 attempt') ||
+                              progress.message.startsWith('Stage 1 failed') ||
+                              progress.message.startsWith('Stage 1 passed')) && (
+                              <span className="inline-flex rounded-full bg-success-soft px-2.5 py-1 text-xs font-semibold text-success">
+                                Sandbox check
+                              </span>
+                            )}
+                          </>
+                        )}
+
+                        {progress.message && (
+                          <p className="text-xs text-text-muted">
+                            {progress.message}
+                          </p>
+                        )}
+
+                        {progress.error && (
+                          <p className="text-xs text-red-500">
+                            Error: {progress.error}
+                          </p>
+                        )}
+
+                        {progress.accepted !== null && (
+                          <p className="text-xs text-text-muted">
+                            Accepted: {progress.accepted ? 'Yes' : 'No'}
+                          </p>
+                        )}
+
+                        {progress.reward !== null && (
+                          <p className="text-xs text-text-muted">
+                            Reward: {progress.reward}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {!progress && task && (
+                      <div className="mt-3 border-t border-border pt-3 text-xs text-text-muted">
+                        Target files: {task.target_files.length}
+                        {task.nop_reward !== null && (
+                          <span className="ml-3">No-op reward: {task.nop_reward}</span>
+                        )}
+                        {task.oracle_reward !== null && (
+                          <span className="ml-3">Oracle reward: {task.oracle_reward}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Completion Message */}
           {isCompleted && (
@@ -839,8 +1499,82 @@ export default function PipelineRunner() {
               </p>
             </div>
           )}
+              {/* Recent Runs */}
+              <div className="mt-7 border-t border-border pt-6">
+                <div className="mb-4 flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-text">
+                    Recent Runs
+                  </h3>
+
+                  <button
+                    type="button"
+                    onClick={() => void loadRecentRuns()}
+                    disabled={isLoadingRecentRuns}
+                    className="text-xs font-medium text-brand hover:underline disabled:opacity-50"
+                  >
+                    Refresh
+                  </button>
+                </div>
+
+                {isLoadingRecentRuns ? (
+                  <p className="text-xs text-text-muted">
+                    Loading recent runs...
+                  </p>
+                ) : recentRuns.length === 0 ? (
+                  <p className="rounded-xl bg-surface-muted p-4 text-xs text-text-muted">
+                    No previous runs available.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {recentRuns.map((run) => (
+                      <div
+                        key={run.run_id}
+                        className="rounded-xl border border-border bg-surface-muted p-4"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-semibold text-text">
+                            {run.run_id}
+                          </span>
+
+                          <span className="rounded-full bg-neutral-soft px-2.5 py-1 text-xs font-semibold text-neutral">
+                            {run.status}
+                          </span>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-2 gap-3 text-xs text-text-muted sm:grid-cols-3">
+                          <p>
+                            Tasks generated: {run.tasks_generated}
+                          </p>
+                          <p>
+                            Accepted: {run.tasks_accepted}
+                          </p>
+                          <p>
+                            Rejected: {run.tasks_rejected}
+                          </p>
+                        </div>
+
+                        <div className="mt-3 border-t border-border pt-3 text-xs text-text-muted">
+                          <p>Repository: {run.repo}</p>
+                          <p className="mt-1">
+                            Commit: {run.base_commit.slice(0, 12)}
+                          </p>
+                          <p className="mt-1">
+                            Created: {new Date(run.created_at).toLocaleString()}
+                          </p>
+                        </div>
+
+                        {run.error && (
+                          <p className="mt-2 break-words text-xs text-red-500">
+                            Error: {run.error}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
         </div>
-      </div>
     </section>
   )
 }

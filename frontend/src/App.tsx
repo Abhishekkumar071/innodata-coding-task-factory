@@ -1,5 +1,6 @@
 
-import { useState } from 'react'
+import {  useCallback, useEffect, useState } from 'react'
+import { getTasks, getHealth } from './services/api'
 import PipelineRunner from './features/pipeline/PipelineRunner'
 import VariationsTable from './features/variations/VariationsTable'
 import TaskInspector from './features/task-inspector/TaskInspector'
@@ -26,9 +27,100 @@ const navigation = [
   },
 ]
 
+const isMockMode = import.meta.env.VITE_USE_MOCKS === '1'
+
 function App() {
   const [activePage, setActivePage] = useState<ActivePage>('pipeline')
   const [selectedTask, setSelectedTask] = useState<TaskSummary | null>(null)
+  const [tasks, setTasks] = useState<TaskSummary[]>([])
+  const [tasksLoading, setTasksLoading] = useState(true)
+  const [tasksError, setTasksError] = useState<string | null>(null)
+  const [backendHealthy, setBackendHealthy] = useState<boolean | null>(null)
+
+  const loadTasks = useCallback(async () => {
+    setTasksLoading(true)
+    setTasksError(null)
+
+    try {
+      const data = await getTasks()
+      setTasks(data)
+
+      setSelectedTask((currentTask) => {
+        if (currentTask) {
+          return currentTask
+        }
+
+        return data.find((item) => item.status === 'harbor_passed') ?? null
+      })
+    } catch (error) {
+      setTasksError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to load tasks.',
+      )
+    } finally {
+      setTasksLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    let isActive = true
+
+    getTasks()
+      .then((data) => {
+        if (isActive) {
+          setTasks(data)
+
+          setSelectedTask((currentTask) => {
+            if (currentTask) return currentTask
+
+            return (
+              data.find((task) => task.status === 'harbor_passed') ?? null
+            )
+          })
+        }
+      })
+      .catch((error: unknown) => {
+        if (isActive) {
+          setTasksError(
+            error instanceof Error
+              ? error.message
+              : 'Unable to load tasks.',
+          )
+        }
+      })
+      .finally(() => {
+        if (isActive) setTasksLoading(false)
+      })
+
+    return () => {
+      isActive = false
+    }
+  }, [])
+
+useEffect(() => {
+  if (isMockMode) {
+    return
+  }
+
+  let isActive = true
+
+  getHealth()
+    .then(() => {
+      if (isActive) {
+        setBackendHealthy(true)
+      }
+    })
+    .catch(() => {
+      if (isActive) {
+        setBackendHealthy(false)
+      }
+    })
+
+  return () => {
+    isActive = false
+  }
+}, [])
 
   const currentPage = navigation.find(
     (item) => item.id === activePage,
@@ -42,13 +134,30 @@ function App() {
   const renderPage = () => {
     switch (activePage) {
       case 'pipeline':
-        return <PipelineRunner />
+        return <PipelineRunner onRunComplete={loadTasks} />
 
       case 'variations':
-        return <VariationsTable onSelectTask={handleSelectTask} />
+        return (
+          <VariationsTable
+            tasks={tasks}
+            isLoading={tasksLoading}
+            error={tasksError}
+            onRefresh={loadTasks}
+            onSelectTask={handleSelectTask}
+          />
+        )
 
       case 'inspector':
-        return <TaskInspector task={selectedTask} />
+      return (
+        <TaskInspector
+          task={selectedTask}
+          tasks={tasks}
+          isLoading={tasksLoading}
+          error={tasksError}
+          onRefresh={loadTasks}
+          onSelectTask={handleSelectTask}
+        />
+      )
     }
   }
 
@@ -162,8 +271,27 @@ function App() {
               </div>
             </div>
 
-            <div className="hidden items-center gap-2 text-xs text-text-muted sm:flex">
-              <span className="rounded-full border border-border px-3 py-1.5">
+            <div className="flex items-center gap-3 text-xs text-text-muted">
+              <span className="flex items-center gap-2 rounded-full border border-border px-3 py-1.5">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    backendHealthy === true
+                      ? 'bg-green-500'
+                      : backendHealthy === false
+                        ? 'bg-red-500'
+                        : 'bg-yellow-500'
+                  }`}
+                />
+                {isMockMode
+                  ? 'Mock Mode'
+                  : backendHealthy === true
+                    ? 'Backend Connected'
+                    : backendHealthy === false
+                      ? 'Backend Unavailable'
+                      : 'Checking backend...'}
+              </span>
+
+              <span className="hidden rounded-full border border-border px-3 py-1.5 sm:inline-flex">
                 pallets/click
               </span>
             </div>

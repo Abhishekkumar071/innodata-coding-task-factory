@@ -199,9 +199,69 @@ Regression tests: 120 passed
 `,
 }
 
+
+
 export function getMockTask(taskId: string): TaskInspector {
   if (taskId === 'task-mock-001') {
     return mockTaskInspector
+  }
+
+  if (taskId === 'task-mock-002') {
+    return {
+      task_toml: `[task]
+id = "task-mock-002"
+title = "Support configurable command routing"
+difficulty = "medium"
+`,
+      instruction_md: `# Task: Configurable Command Routing
+
+Mock demonstration preview for the command-routing task.
+
+Target files:
+- src/click/core.py
+- src/click/decorators.py
+
+This preview is demonstration data, not an actual implementation specification.
+`,
+      solution_patch: `# Mock preview only.
+# No actual solution patch is recorded for task-mock-002.
+`,
+      feature_test_code: `# Mock preview only.
+# No actual feature test implementation is recorded.
+`,
+      fail_to_pass: [],
+      pass_to_pass: [],
+      validations: mockValidations.map((validation) => ({
+        ...validation,
+        task_id: 'task-mock-002',
+      })),
+      package_path: 'mock/artifacts/tasks/task-mock-002',
+    }
+  }
+
+  if (taskId === 'task-mock-003') {
+    return {
+      task_toml: `[task]
+id = "task-mock-003"
+title = "Add configurable terminal formatting behavior"
+difficulty = "medium"
+`,
+      instruction_md: `# Task: Configurable Terminal Formatting
+
+Mock demonstration preview.
+
+Target file:
+- src/click/termui.py
+
+This is demonstration data only. Actual task instructions are not available.
+`,
+      solution_patch: '# No solution patch available in mock data.',
+      feature_test_code: '# No feature test implementation available in mock data.',
+      fail_to_pass: [],
+      pass_to_pass: [],
+      validations: [],
+      package_path: null,
+    }
   }
 
   return {
