@@ -1,9 +1,12 @@
 
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import type { TaskSummary, TaskAxis } from '../../types/api'
-import { getTasks } from '../../services/api'
 
 interface VariationsTableProps {
+  tasks: TaskSummary[]
+  isLoading: boolean
+  error: string | null
+  onRefresh: () => void
   onSelectTask: (task: TaskSummary) => void
 }
 
@@ -91,67 +94,17 @@ function RewardValue({
 }
 
 export default function VariationsTable({
+  tasks,
+  isLoading,
+  error,
+  onRefresh,
   onSelectTask,
 }: VariationsTableProps) {
-  const [tasks, setTasks] = useState<TaskSummary[]>([])
-  const [isLoading, setIsLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<
     TaskSummary['status'] | 'all'
   >('all')
   const [axisFilter, setAxisFilter] = useState<TaskAxis | 'all'>('all')
-
-  // Used by the Refresh and Try again buttons.
-  const loadTasks = async () => {
-    setIsLoading(true)
-    setError(null)
-
-    try {
-      const data = await getTasks()
-      setTasks(data)
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to load task data from the backend.',
-      )
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  // Initial task loading.
-  // State updates happen in promise callbacks, not directly in the effect.
-  useEffect(() => {
-    let isActive = true
-
-    getTasks()
-      .then((data) => {
-        if (isActive) {
-          setTasks(data)
-        }
-      })
-      .catch((err: unknown) => {
-        if (isActive) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : 'Unable to load task data from the backend.',
-          )
-        }
-      })
-      .finally(() => {
-        if (isActive) {
-          setIsLoading(false)
-        }
-      })
-
-    return () => {
-      isActive = false
-    }
-  }, [])
 
   const totalAxes = new Set(tasks.map((task) => task.axis)).size
 
@@ -277,7 +230,7 @@ export default function VariationsTable({
 
           <button
             type="button"
-            onClick={() => void loadTasks()}
+            onClick={onRefresh}
             disabled={isLoading}
             className="inline-flex items-center gap-2 rounded-xl border border-border bg-white px-4 py-2.5 text-sm font-medium text-text transition hover:border-brand/40 hover:bg-brand-soft disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -410,7 +363,7 @@ export default function VariationsTable({
             </p>
             <button
               type="button"
-              onClick={() => void loadTasks()}
+              onClick={onRefresh}
               className="mt-5 rounded-xl bg-brand px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-hover"
             >
               Try again
