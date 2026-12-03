@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +40,7 @@ from task_factory.harbor_writer import write_text_lf
 from task_factory.schemas import (
     TASK_ID_MAX_LENGTH,
     TASK_ID_PATTERN,
+    FeatureBlueprint,
     RunResult,
     TaskStatus,
     ValidationMode,
@@ -579,8 +580,12 @@ def _md_cell(text: object) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
-def write_evidence_summary(result: RunResult) -> Path:
-    """Write ``summary.json``, ``summary.md`` and ``environment.json``; return summary.json."""
+def write_evidence_summary(result: RunResult, *,
+                           blueprints: Sequence[FeatureBlueprint] | None = None) -> Path:
+    """Write ``summary.json``, ``summary.md`` and ``environment.json``; return summary.json.
+
+    With ``blueprints`` (the run's accepted blueprints), ``diversity.json`` is written too.
+    """
     settings = get_settings()
     evidence_root = settings.artifacts_dir / "validation_evidence"
     evidence_root.mkdir(parents=True, exist_ok=True)
@@ -693,8 +698,25 @@ def write_evidence_summary(result: RunResult) -> Path:
         "pytest_pin": settings.pytest_pin,
     }
     write_text_lf(evidence_root / "environment.json", json.dumps(environment, indent=2))
+    if blueprints is not None:
+        write_diversity_report(blueprints, evidence_root / "diversity.json")
     logger.info("wrote evidence summary %s", summary_path)
     return summary_path
+
+
+def write_diversity_report(blueprints: Sequence[FeatureBlueprint],
+                           out_path: Path | None = None) -> Path:
+    """Persist ``variation_engine.diversity_report()`` as ``diversity.json`` (UTF-8, LF).
+
+    Default location: ``<ARTIFACTS_DIR>/validation_evidence/diversity.json``.
+    """
+    from task_factory.variation_engine import diversity_report  # lazy: AI-side module
+
+    path = out_path or (get_settings().artifacts_dir / "validation_evidence" / "diversity.json")
+    report = diversity_report(list(blueprints))
+    write_text_lf(path, json.dumps(report, indent=2, ensure_ascii=False))
+    logger.info("wrote diversity report %s (ok=%s)", path, report.get("ok"))
+    return path
 
 
 __all__ = [
@@ -706,5 +728,6 @@ __all__ = [
     "reset_harbor_state",
     "run_single_harbor",
     "validate_task",
+    "write_diversity_report",
     "write_evidence_summary",
 ]

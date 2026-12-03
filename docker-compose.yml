@@ -1,0 +1,66 @@
+# Judge execution container for the Coding Task Factory (docs/architecture.md §12.2).
+#
+# Linux / WSL2 only. Run every command from the repository root:
+#
+#   docker compose build
+#   A. Environment check:      docker compose run --rm factory doctor
+#   B. Validate shipped tasks: docker compose run --rm factory validate --tasks artifacts/tasks
+#   C. Replay generation:      docker compose run --rm factory generate --replay --out _tmp_replay
+#   D. Fresh generation (needs LLM_API_KEY in .env):
+#                              docker compose run --rm factory generate --count 5
+#   Control Room API (optional):  docker compose --profile ui up backend   -> http://localhost:8000
+#
+# Path parity: the repo is mounted at the SAME absolute path inside the container (${PWD})
+# and the host Docker socket is shared, so the sandbox and Harbor containers started from
+# inside resolve their bind mounts on the host exactly as on a native run.
+# Secrets come only from an optional .env file; nothing is hard-coded here.
+# Files written to the repo are owned by root (the Docker socket needs root or the docker group).
+
+x-factory-build: &factory-build
+  context: .
+  dockerfile_inline: |
+    FROM docker:27-cli AS dockercli
+
+    FROM python:3.12-slim
+    RUN apt-get update \
+     && apt-get install -y --no-install-recommends git ca-certificates \
+     && rm -rf /var/lib/apt/lists/*
+    # Docker CLI + compose/buildx plugins for the sandbox and Harbor (daemon = host socket).
+    COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+    COPY --from=dockercli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+    # Harbor in its own venv (ADR-12): its dependencies never mix with the factory's.
+    RUN python -m venv /opt/harbor \
+     && /opt/harbor/bin/pip install --no-cache-dir "harbor==0.25.*"
+    # Factory dependencies; the live source comes from the mounted repo via PYTHONPATH.
+    COPY pyproject.toml README.md /opt/factory/
+    COPY task_factory /opt/factory/task_factory
+    COPY backend /opt/factory/backend
+    RUN pip install --no-cache-dir /opt/factory
+    RUN git config --global --add safe.directory '*'
+
+x-factory-common: &factory-common
+  build: *factory-build
+  image: innodata-task-factory:local
+  working_dir: ${PWD}
+  volumes:
+    - ${PWD}:${PWD}
+    - /var/run/docker.sock:/var/run/docker.sock
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    PYTHONPATH: ${PWD}
+    HARBOR_BIN: /opt/harbor/bin/harbor  # overrides a host path from .env
+
+services:
+  factory:
+    <<: *factory-common
+    entrypoint: ["python", "-m", "task_factory"]
+    command: ["doctor"]
+
+  backend:
+    <<: *factory-common
+    profiles: ["ui"]
+    entrypoint: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"

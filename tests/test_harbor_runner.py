@@ -19,6 +19,7 @@ from task_factory import harbor_runner as hr
 from task_factory.config import PINNED_BASE_COMMIT, get_settings
 from task_factory.errors import ConfigError, HarborError
 from task_factory.schemas import (
+    FeatureBlueprint,
     RunConfig,
     RunResult,
     TaskRecord,
@@ -815,3 +816,56 @@ def test_live_harbor_validates_sample_task(sample_task_dir, monkeypatch):
     nop, oracle = hr.validate_task(sample_task_dir, "live_smoke")
     assert nop.accepted and nop.reward == 0.0
     assert oracle.accepted and oracle.reward == 1.0
+
+
+# --------------------------------------------------------------------------------------
+# diversity.json (variation_engine.diversity_report persisted by the evidence writer)
+# --------------------------------------------------------------------------------------
+
+
+def _blueprint(task_id: str, axis: str, symbols: list[str]) -> FeatureBlueprint:
+    return FeatureBlueprint(task_id=task_id, axis=axis, title=f"Title {task_id}",  # type: ignore[arg-type]
+                            summary="s", target_files=["src/click/core.py"],
+                            target_symbols=symbols, difficulty="medium",
+                            acceptance_criteria=["a"], non_goals=["n"])
+
+
+BLUEPRINTS = [
+    _blueprint("click-01-alpha", "parameter-validation", ["click.types.IntRange"]),
+    _blueprint("click-02-beta", "command-routing", ["click.core.Group.resolve_command"]),
+    _blueprint("click-03-gamma", "formatting-termui", ["click.formatting.HelpFormatter"]),
+]
+
+
+def test_write_diversity_report_default_path_and_schema():
+    path = hr.write_diversity_report(BLUEPRINTS)
+    assert path == get_settings().artifacts_dir / "validation_evidence" / "diversity.json"
+    data = path.read_bytes()
+    assert b"\r" not in data and not data.startswith(b"\xef\xbb\xbf")
+    report = json.loads(data)
+    assert {"threshold", "max_jaccard", "pairs", "axis_counts", "ok", "tasks"} <= set(report)
+    assert report["tasks"] == [bp.task_id for bp in BLUEPRINTS]
+    assert len(report["pairs"]) == 3 and report["ok"] is True and report["max_jaccard"] == 0.0
+    assert report["axis_counts"] == {"command-routing": 1, "formatting-termui": 1,
+                                     "parameter-validation": 1}
+
+
+def test_write_diversity_report_custom_path_flags_overlap(tmp_path):
+    overlapping = [*BLUEPRINTS,
+                   _blueprint("click-04-delta", "parameter-validation", ["click.types.IntRange"])]
+    path = hr.write_diversity_report(overlapping, tmp_path / "custom" / "div.json")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert path == tmp_path / "custom" / "div.json"
+    assert report["ok"] is False and report["max_jaccard"] == 1.0
+
+
+def test_write_evidence_summary_writes_diversity_only_with_blueprints(monkeypatch):
+    monkeypatch.setattr(hr, "_probe", lambda cmd: None)
+    root = get_settings().artifacts_dir / "validation_evidence"
+    hr.write_evidence_summary(_run_result())
+    assert not (root / "diversity.json").exists()  # existing callers unchanged
+    hr.write_evidence_summary(_run_result(), blueprints=BLUEPRINTS)
+    report = json.loads((root / "diversity.json").read_text(encoding="utf-8"))
+    assert report["tasks"] == [bp.task_id for bp in BLUEPRINTS]
+    assert {"summary.json", "summary.md", "environment.json", "diversity.json"} <= {
+        p.name for p in root.iterdir()}
