@@ -40,7 +40,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from task_factory import harbor_writer, sandbox_precheck
+from task_factory import harbor_writer, repo_analyzer, sandbox_precheck
 from task_factory.config import get_settings
 from task_factory.errors import (
     GuardViolation,
@@ -61,7 +61,7 @@ from task_factory.variation_engine import feature_test_filename
 
 logger = logging.getLogger("task_factory.synthesizer")
 
-PROMPT_NAME = "synthesize_v2"
+PROMPT_NAME = "synthesize_v3"
 REVISE_PROMPT_NAME = "revise_instruction_v1"
 PURPOSE = "synthesize"
 REVISE_PURPOSE = "revise_instruction"
@@ -75,6 +75,11 @@ MAX_FAILURE_DETAIL_CHARS = 1500
 MAX_FAILURE_DETAILS_TOTAL = 5000
 TRUNCATION_MIN_RATIO = 0.6  # a new file smaller than 60% of the original looks truncated
 TRUNCATION_MIN_SIZE = 2000  # only judge files big enough for the ratio to be meaningful
+EXCERPT_MIN_LINES = 500  # larger files are sent as exact excerpts around the target symbols
+EXCERPT_CONTEXT = 3
+HEADER_MAX_LINES = 60
+CLASS_HEADER_MAX_LINES = 40
+MAX_OUTLINE_ENTRIES = 150
 _MIN_LITERAL_LEN = 3
 _DATA_TAGS = ("repository_data", "previous_attempt")
 _TEST_DENY = tuple(
@@ -158,7 +163,7 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
     )
     max_generations = 1 + int(get_settings().max_repair_attempts)
     system, user_template = load_prompt(PROMPT_NAME)
-    sources_text = _render_sources(originals)
+    sources_text = _render_sources(originals, blueprint.target_symbols)
 
     attempts: list[PrecheckResult] = []
     feedback = ""
@@ -907,12 +912,87 @@ def _neutralize(text: str) -> str:
     return text
 
 
-def _render_sources(originals: dict[str, str]) -> str:
-    blocks = []
-    for path, content in originals.items():
-        blocks.append(f'<repository_data path="{path}">\n{_neutralize(content.rstrip())}\n'
-                      "</repository_data>")
-    return "\n\n".join(blocks)
+def _render_sources(originals: dict[str, str], target_symbols: Sequence[str] = ()) -> str:
+    return "\n\n".join(file_context(path, content, target_symbols)
+                       for path, content in originals.items())
+
+
+def file_context(path: str, content: str, target_symbols: Sequence[str]) -> str:
+    """Prompt block for one target file: the whole file, or exact excerpts of a large one.
+
+    Files longer than ``EXCERPT_MIN_LINES`` are reduced to the import header, the full source
+    of every target symbol found in the file (with its class header for methods) and an outline
+    of the remaining definitions. Excerpts are verbatim, so ``search`` snippets copied from them
+    still match; uniqueness is always checked against the complete file (:func:`apply_edits`).
+    If no target symbol is found in the file, the whole file is sent.
+    """
+    text = content.rstrip()
+    lines = text.split("\n")
+    if len(lines) <= EXCERPT_MIN_LINES:
+        return f'<repository_data path="{path}">\n{_neutralize(text)}\n</repository_data>'
+    spans = repo_analyzer.symbol_spans(content, path)
+    ranges = _target_ranges(spans, target_symbols)
+    if not ranges:
+        return f'<repository_data path="{path}">\n{_neutralize(text)}\n</repository_data>'
+    first_def = min((start for start, _ in spans.values()), default=len(lines) + 1)
+    ranges.append((1, min(first_def - 1, HEADER_MAX_LINES)))
+    merged = _merge_ranges([(max(1, a - EXCERPT_CONTEXT), min(len(lines), b + EXCERPT_CONTEXT))
+                            for a, b in ranges if b >= a])
+    shown = set()
+    parts = [f'<repository_data path="{path}" excerpt="true">',
+             f"[{path} has {len(lines)} lines; only the excerpts below are shown. Each excerpt "
+             "starts with a '<<< lines a-b >>>' marker that is NOT part of the file.]"]
+    for start, end in merged:
+        shown.update(range(start, end + 1))
+        parts.append(f"<<< lines {start}-{end} >>>")
+        parts.append(_neutralize("\n".join(lines[start - 1:end])))
+    outline = [f"  {name} (line {start})" for name, (start, _) in
+               sorted(spans.items(), key=lambda item: item[1][0]) if start not in shown]
+    if outline:
+        parts.append("<<< outline of other definitions (names only, not file text) >>>")
+        parts.extend(outline[:MAX_OUTLINE_ENTRIES])
+        if len(outline) > MAX_OUTLINE_ENTRIES:
+            parts.append(f"  ... ({len(outline) - MAX_OUTLINE_ENTRIES} more)")
+    parts.append("</repository_data>")
+    return "\n".join(parts)
+
+
+def _target_ranges(spans: dict[str, tuple[int, int]],
+                   target_symbols: Sequence[str]) -> list[tuple[int, int]]:
+    """Line ranges of the targets present in this file (+ class header for methods)."""
+    ranges: list[tuple[int, int]] = []
+    for symbol in target_symbols:
+        qual = _resolve_span(spans, symbol)
+        if qual is None:
+            continue
+        start, end = spans[qual]
+        ranges.append((start, end))
+        parent = qual.rsplit(".", 1)[0]
+        if parent in spans:  # a method: show its class signature/docstring/attributes
+            cls_start, cls_end = spans[parent]
+            children = [s for q, (s, _) in spans.items() if q.startswith(parent + ".")]
+            header_end = min(children, default=cls_end) - 1
+            ranges.append((cls_start, min(header_end, cls_start + CLASS_HEADER_MAX_LINES)))
+    return ranges
+
+
+def _resolve_span(spans: dict[str, tuple[int, int]], symbol: str) -> str | None:
+    s = symbol.strip().strip("`").removesuffix("()")
+    if s in spans:
+        return s
+    tail = s.removeprefix("click.")
+    matches = [q for q in spans if q == tail or q.endswith("." + tail)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _feedback_block(previous: tuple[SynthesisResponse, dict[str, str]] | None,

@@ -56,6 +56,7 @@ MAX_TASK_NUMBER = 99
 MAX_ROUNDS = 2
 DIVERSITY_JACCARD_MAX = 0.3  # architecture §18: pairwise target_symbols Jaccard < 0.3
 UPSTREAM_TEXT_JACCARD_MAX = 0.5
+DESCRIPTION_JACCARD_MAX = 0.6  # two proposals whose title+summary words overlap this much
 MIN_CRITERIA, MAX_CRITERIA = 3, 8
 MAX_TARGET_FILES = 3
 MAX_SYMBOL_INDEX_CHARS = 120_000
@@ -220,6 +221,7 @@ def _upstream_tokens(entry: str) -> set[str]:
 class _Accepted:
     blueprint: FeatureBlueprint
     names: set[str]
+    words: set[str] = field(default_factory=set)
 
 
 def _schema_problem(p: BlueprintProposal, axes: Sequence[str], snapshot: RepoSnapshot,
@@ -273,10 +275,14 @@ def _upstream_problem(p: BlueprintProposal, upstream: list[str]) -> str | None:
     return None
 
 
-def _diversity_problem(bp: FeatureBlueprint, names: set[str],
+def _diversity_problem(bp: FeatureBlueprint, names: set[str], words: set[str],
                        accepted: list[_Accepted]) -> str | None:
     for other in accepted:
         ob = other.blueprint
+        text_score = _jaccard(words, other.words)
+        if len(words) >= 4 and text_score >= DESCRIPTION_JACCARD_MAX:
+            return f"describes nearly the same feature as {ob.task_id} (title/summary " \
+                   f"similarity {text_score:.2f} >= {DESCRIPTION_JACCARD_MAX})"
         score = _jaccard(bp.target_symbols, ob.target_symbols)
         if score >= DIVERSITY_JACCARD_MAX:
             return f"target_symbols overlap {ob.task_id} (Jaccard {score:.2f} >= " \
@@ -307,9 +313,54 @@ def round_robin_counts(axes: Sequence[str], total: int) -> dict[str, int]:
     return counts
 
 
+def compact_signature(signature: str) -> str:
+    """``(self, ctx: Context, name: str | None = None) -> None`` -> ``(self, ctx, name=None)``.
+
+    Annotations are dropped and long defaults shortened to ``...`` to save prompt tokens; a
+    signature that does not parse is returned truncated.
+    """
+    if not signature.startswith("("):
+        return signature[:80]
+    params_text = signature.split(" -> ", 1)[0]
+    try:
+        func = ast.parse(f"def _f{params_text}: pass").body[0]
+    except SyntaxError:
+        return signature[:100]
+    assert isinstance(func, ast.FunctionDef)
+    args = func.args
+    out: list[str] = []
+    positional = [*args.posonlyargs, *args.args]
+    defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+    for arg, default in zip(positional, defaults, strict=True):
+        out.append(arg.arg + _short_default(default))
+    if args.vararg:
+        out.append(f"*{args.vararg.arg}")
+    elif args.kwonlyargs:
+        out.append("*")
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        out.append(arg.arg + _short_default(default))
+    if args.kwarg:
+        out.append(f"**{args.kwarg.arg}")
+    return f"({', '.join(out)})"
+
+
+def _short_default(node: ast.expr | None) -> str:
+    if node is None:
+        return ""
+    text = ast.unparse(node)
+    return f"={text}" if len(text) <= 16 else "=..."
+
+
 def render_symbol_index(snapshot: RepoSnapshot, limit: int = MAX_SYMBOL_INDEX_CHARS) -> str:
-    """Public classes/functions/methods grouped by file, deterministic and size-capped."""
+    """Public classes/functions/methods grouped by file; compact, deterministic, size-capped.
+
+    Format: a ``[src/click/core.py -> click.core]`` header per file, then one line per symbol
+    without the module prefix (``Context.invoke(self, callback, *args, **kwargs) - doc``).
+    ``NameIndex.resolve`` maps such short names back to fully qualified ones.
+    """
+    module_of = {s.file: s.qualname for s in snapshot.symbols if s.kind == "module"}
     lines: list[str] = []
+    current_file = ""
     for sym in sorted(snapshot.symbols, key=lambda s: (s.file, s.lineno, s.qualname)):
         if sym.kind == "module":
             continue
@@ -317,9 +368,14 @@ def render_symbol_index(snapshot: RepoSnapshot, limit: int = MAX_SYMBOL_INDEX_CH
         private = [p for p in parts[1:] if p.startswith("_") and p != "__init__"]
         if private:
             continue
-        sig = sym.signature if len(sym.signature) <= 160 else sym.signature[:157] + "..."
-        doc = f" - {sym.doc_head[:80]}" if sym.doc_head else ""
-        lines.append(f"{sym.file}: {sym.qualname}{sig}{doc}")
+        module = module_of.get(sym.file, "")
+        if sym.file != current_file:
+            current_file = sym.file
+            lines.append(f"[{sym.file} -> {module}]" if module else f"[{sym.file}]")
+        name = sym.qualname.removeprefix(f"{module}.") if module else sym.qualname
+        sig = compact_signature(sym.signature) if sym.signature else ""
+        doc = f" - {sym.doc_head[:70]}" if sym.doc_head else ""
+        lines.append(f"{name}{sig}{doc}")
     out: list[str] = []
     size = 0
     for i, line in enumerate(lines):
@@ -463,10 +519,11 @@ def _evaluate(p: BlueprintProposal, number: int, axes: list[str], snapshot: Repo
         return reject("upstream", problem)
     names = {normalize_name(n) for n in p.new_public_names}
     names = {n for n in names if len(n) >= _MIN_NAME_LEN}
-    problem = _diversity_problem(blueprint, names, accepted)
+    words = _content_words(f"{p.title} {p.summary}")
+    problem = _diversity_problem(blueprint, names, words, accepted)
     if problem:
         return reject("diversity", problem)
-    accepted.append(_Accepted(blueprint=blueprint, names=names))
+    accepted.append(_Accepted(blueprint=blueprint, names=names, words=words))
     return None
 
 
