@@ -615,3 +615,9 @@ def test_short_index_names_resolve_to_fully_qualified(snapshot):
     idx = NameIndex.build(snapshot)
     assert idx.resolve("Option.__init__") == "click.core.Option.__init__"
     assert idx.resolve("IntRange.convert") == "click.types.IntRange.convert"
+
+
+def test_ideate_prompt_describes_the_compact_index_format(snapshot):
+    _, _, llm = run(snapshot, [seven()])
+    user = llm.calls[0]["user"]
+    assert "Each `[file -> module]` header" in user and "[src/click/core.py -> click.core]" in user
