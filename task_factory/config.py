@@ -48,9 +48,10 @@ class Settings(BaseModel):
     pytest_pin: str = Field(PINNED_PYTEST_VERSION, pattern=r"^\d+(\.\d+){1,2}$")
     upstream_changes_path: Path = Path("artifacts/upstream/CHANGES.md")
 
-    # LLM (Decision D1, final): Groq primary (httpx REST) + optional Gemini fallback.
-    llm_provider: str = "groq"
-    llm_model: str = "llama-3.3-70b-versatile"
+    # LLM (Decision D1, final): OpenAI primary (httpx REST) + optional Gemini fallback
+    # (google-genai SDK). The fallback stays off by default so a single key is enough.
+    llm_provider: str = "openai"
+    llm_model: str = "gpt-4o"
     llm_api_key: SecretStr | None = None
     llm_fallback_enabled: bool = False
     llm_fallback_provider: str = "google-genai"

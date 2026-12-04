@@ -758,7 +758,7 @@ def test_write_evidence_summary(monkeypatch):
     assert env["factory_git_sha"] == "a" * 40
     assert env["click_base_commit"] == PINNED_BASE_COMMIT and env["click_release_tag"] == "8.5.1"
     assert env["sandbox_image"] == "click-sandbox:cf19179e8e2f"
-    assert (env["llm_provider"], env["llm_model"]) == ("groq", "llama-3.3-70b-versatile")
+    assert (env["llm_provider"], env["llm_model"]) == ("openai", "gpt-4o")
     assert env["llm_fallback_enabled"] is False
     assert env["llm_fallback_provider"] is None and env["llm_fallback_model"] is None
     assert not any("key" in k.lower() for k in env)

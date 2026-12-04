@@ -2,7 +2,7 @@
 
 Automated **feature-development task factory** for the **Innodata AI Hackathon 2026 — Track 1: Coding Task Factory**. It analyzes a pinned, clean commit of **[`pallets/click`](https://github.com/pallets/click)**, generates **5+ substantively different** feature-development tasks in strict **Harbor `0.25.x`** format, and proves every package automatically: Harbor `nop` → `0.0`, Harbor `oracle` → `1.0`, deliberately broken mutants → `< 1.0`. Everything is driven by a reproducible CLI, with a Control Room web UI for live inspection.
 
-> **Project status (27 Nov 2026):** Architecture and contracts finalized (v2). Implementation in progress per [`docs/day-wise-plan.md`](./docs/day-wise-plan.md). Commands below marked *(planned)* land by the milestone shown.
+> **Status:** the pipeline, Stage 1 sandbox, Harbor validation, mutation testing, backend API and Control Room UI are implemented and covered by CI. The final curated task set, validation evidence, recorded LLM cache and the metrics in [`docs/TECHNICAL_EXPLANATION.md`](./docs/TECHNICAL_EXPLANATION.md) are produced during the M4 evidence harvest (see [`docs/day-wise-plan.md`](./docs/day-wise-plan.md)).
 
 ---
 
@@ -12,7 +12,7 @@ Automated **feature-development task factory** for the **Innodata AI Hackathon 2
 pallets/click @ base_commit
   → Analyze (AST map, upstream feature index) → Baseline (stable pass_to_pass, 3 runs in Docker)
   → Ideate (5 orthogonal axes + scope/novelty/diversity guards)
-  → Synthesize (instruction.md + whole-file edits → git diff + feature tests)
+  → Synthesize (instruction.md + search/replace edits → git diff + feature tests)
   → Stage 1 sandbox (same image + same test.sh as Harbor; self-repair ≤ 3)
   → Package (fixed Harbor templates + leak/scope validation)
   → Stage 2 Harbor (nop = 0.0, oracle = 1.0) → Mutation testing → Evidence bundle
@@ -56,13 +56,18 @@ pip install -e ".[dev]"
 cp .env.example .env                                  # LLM key only needed for path D
 ```
 
+LLM (Decision D1): OpenAI `gpt-4o` is the default primary (`LLM_PROVIDER=openai`, `LLM_API_KEY`). An optional Gemini fallback is enabled with `LLM_FALLBACK_ENABLED=true` + `LLM_FALLBACK_API_KEY`. Both are configured in `.env` (never committed).
+
 ### Judge paths
-| Path | Command | API key | Available |
+| Path | Command | API key | Notes |
 | :--- | :--- | :---: | :--- |
-| A. Environment check | `python -m task_factory doctor` | No | *(planned, M3 — 3 Dec)* |
-| B. Validate shipped tasks | `python -m task_factory validate --tasks artifacts/tasks` | No | *(planned, M3)* |
-| C. Replay generation | `python -m task_factory generate --replay --out _tmp_replay` | No | *(planned, M3)* |
-| D. Fresh generation | `python -m task_factory generate --count 5 --out artifacts/tasks` | Yes | *(planned, M2 — 1 Dec)* |
+| A. Environment check | `python -m task_factory doctor` | No | Docker, Harbor 0.25.x, Python, git, disk, LF integrity |
+| B. Validate shipped tasks | `python -m task_factory validate --tasks artifacts/tasks` | No | Harbor `nop`/`oracle` for every shipped package (needs Docker + Harbor) |
+| C. Replay generation | `python -m task_factory generate --replay --out _tmp_replay` | No | Replays the recorded LLM cache (`artifacts/llm_cache/`) committed with the final M4 run |
+| D. Fresh generation | `python -m task_factory generate --count 5 --out artifacts/tasks` | Yes | Live LLM run with the `.env` provider settings |
+
+Mutation testing for one package: `python -m task_factory mutate --task artifacts/tasks/<task_id>`.
+On Linux/WSL2 the same paths run in Docker: `docker compose run --rm factory doctor` (see `docker-compose.yml`).
 
 Validate one package directly with Harbor:
 ```bash
@@ -70,7 +75,7 @@ harbor run -p artifacts/tasks/<task_id> -a nop    -k 1 -o artifacts/harbor_runs/
 harbor run -p artifacts/tasks/<task_id> -a oracle -k 1 -o artifacts/harbor_runs/manual/<task_id>/harbor_oracle --no-delete -y
 ```
 
-### Control Room *(planned, M2)*
+### Control Room
 ```bash
 uvicorn backend.main:app --port 8000
 cd frontend && npm install && npm run dev            # http://localhost:5173
