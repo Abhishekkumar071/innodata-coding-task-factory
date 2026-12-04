@@ -70,7 +70,8 @@ Field requirements for each proposal:
 - `target_files`: repo-relative paths under `src/click/` that the solution edits (1-3 files),
   primary file first.
 - `target_symbols`: fully qualified existing symbols the solution changes, e.g.
-  `click.core.Option.__init__` (1-6 entries). They must exist in the symbol index below.
+  `click.core.Option.__init__` (1-6 entries): the module from the index header followed by
+  the name listed under it. They must exist in the symbol index below.
 - `new_public_names`: every NEW public name the feature introduces (parameter names, flag
   names, attribute names, function or class names). Empty only if the feature changes
   behaviour without adding any name.
@@ -81,7 +82,8 @@ Field requirements for each proposal:
 - `non_goals`: 1-4 things explicitly out of scope.
 
 <repository_data>
-Public symbol index of click at the pinned base commit (file: qualname signature - first doc line):
+Public symbol index of click at the pinned base commit. Each `[file -> module]` header is
+followed by that module's symbols as `Name(params) - first doc line` (type annotations omitted):
 {{symbol_index}}
 </repository_data>
 

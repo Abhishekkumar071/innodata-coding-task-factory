@@ -793,3 +793,12 @@ def test_unknown_targets_fall_back_to_the_whole_file():
     big = _big_module()
     text = synthesizer.file_context("src/click/big.py", big, ["click.other.Missing"])
     assert "excerpt" not in text and "return x + 350" in text
+
+
+def test_events_are_single_line_for_the_ui(blueprint, snapshot, baseline, sandbox):
+    leaky = INSTRUCTION + '\n    raise ValueError("elapsed_seconds must be >= 0")\n'
+    _, _, events = synth(blueprint, snapshot, baseline, reply(instruction=leaky),
+                         revisions=[revision()])
+    assert events and all("\n" not in m and len(m) <= synthesizer.MAX_EVENT_MESSAGE_CHARS
+                          for _, m in events)
+    assert any("revising instruction only" in m and "LeakageDetected" in m for _, m in events)

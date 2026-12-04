@@ -153,6 +153,7 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
     :class:`ScopeViolation` for a blueprint whose target files are not in the snapshot, and
     propagates run-level errors (``LLMError`` from the provider, ``SandboxError``).
     """
+    emit = _single_line(emit)  # RunEvent messages are rendered as one log line in the UI
     originals = load_originals(snapshot, blueprint)
     ctx = _Context(
         blueprint=blueprint, snapshot=snapshot, baseline=baseline, llm=llm, emit=emit,
@@ -243,6 +244,17 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
     raise PrecheckFailed(f"{blueprint.task_id}: no candidate passed Stage 1 and the package "
                          f"guards after {max_generations} generation(s)",
                          issues=[p[:1500] for p in problems])
+
+
+MAX_EVENT_MESSAGE_CHARS = 500
+
+
+def _single_line(emit: Emit) -> Emit:
+    """Collapse whitespace/newlines and cap length (full details stay in the LLM feedback and
+    the sandbox's ``precheck.json``)."""
+    def wrapped(level: str, message: str) -> None:
+        emit(level, " ".join(str(message).split())[:MAX_EVENT_MESSAGE_CHARS])
+    return wrapped
 
 
 def run_stage1(task_id: str, attempt: int, candidate: CandidateFiles, baseline: BaselineResult,
