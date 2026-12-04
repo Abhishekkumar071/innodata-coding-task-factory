@@ -470,6 +470,127 @@ def test_collect_baseline_pytest_crash_raises(monkeypatch, sandbox, mirror) -> N
         sp.collect_baseline(repo, sha, runs=3)
 
 
+def test_collect_baseline_error_paths(
+    monkeypatch: pytest.MonkeyPatch, sandbox, mirror
+) -> None:
+    repo, sha = mirror
+    with pytest.raises(ConfigError, match="runs must be >= 1"):
+        sp.collect_baseline(repo, sha, runs=0)
+
+    def _timeout(spec: sp.ContainerSpec) -> sp.ContainerResult:
+        return sp.ContainerResult(exit_code=None, stdout="", stderr="", timed_out=True)
+
+    monkeypatch.setattr(sp, "run_container", _timeout)
+    with pytest.raises(SandboxError, match="timed out"):
+        sp.collect_baseline(repo, sha, runs=1)
+
+    def _missing_json(spec: sp.ContainerSpec) -> sp.ContainerResult:
+        return sp.ContainerResult(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp, "run_container", _missing_json)
+    with pytest.raises(SandboxError, match="test_results.json missing"):
+        sp.collect_baseline(repo, sha, runs=1)
+
+    def _bad_json(spec: sp.ContainerSpec) -> sp.ContainerResult:
+        logs = next(Path(m.source) for m in spec.mounts if m.target == "/logs/verifier")
+        (logs / "test_results.json").write_text("{corrupt", encoding="utf-8")
+        return sp.ContainerResult(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp, "run_container", _bad_json)
+    with pytest.raises(SandboxError, match="unreadable test_results.json"):
+        sp.collect_baseline(repo, sha, runs=1)
+
+    def _non_dict(spec: sp.ContainerSpec) -> sp.ContainerResult:
+        logs = next(Path(m.source) for m in spec.mounts if m.target == "/logs/verifier")
+        (logs / "test_results.json").write_text(json.dumps({"results": ["x"]}), encoding="utf-8")
+        return sp.ContainerResult(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp, "run_container", _non_dict)
+    with pytest.raises(SandboxError, match="no results mapping"):
+        sp.collect_baseline(repo, sha, runs=1)
+
+    fake, _ = _baseline_docker([{"a::1": "skipped"}])
+    monkeypatch.setattr(sp, "run_container", fake)
+    with pytest.raises(RepoStateError, match="no passing tests"):
+        sp.collect_baseline(repo, sha, runs=1)
+
+
+def test_verify_in_worktree_patch_apply_and_collection_failures(
+    monkeypatch: pytest.MonkeyPatch, sandbox, mirror
+) -> None:
+    _repo, sha = mirror
+    real_git = sp._git
+
+    def fail_apply_check(repo: Path, *args: str, check: bool = True):  # type: ignore[no-untyped-def]
+        if args[:2] == ("apply", "--check"):
+            return subprocess.CompletedProcess(["git"], 1, stdout="", stderr="hunk failed")
+        return real_git(repo, *args, check=check)
+
+    monkeypatch.setattr(sp, "_git", fail_apply_check)
+    monkeypatch.setattr(sp, "run_container", FakeDocker())
+    result = sp.verify_in_worktree(TASK_ID, 1, _candidate(), _baseline(sha), full_suite=True)
+    assert not result.patch_applies and "does not apply" in result.error_summary
+
+    monkeypatch.setattr(sp, "_git", real_git)
+
+    def collect_crash(spec: sp.ContainerSpec) -> sp.ContainerResult:
+        if "--collect-only" in spec.command:
+            return sp.ContainerResult(exit_code=2, stdout="", stderr="SyntaxError in feature test")
+        raise AssertionError("verifier must not run after collection error")
+
+    monkeypatch.setattr(sp, "run_container", collect_crash)
+    result2 = sp.verify_in_worktree(TASK_ID, 2, _candidate(), _baseline(sha), full_suite=True)
+    assert result2.patch_applies and not result2.oracle_passed
+    assert "collection" in result2.error_summary.lower() or "exit 2" in result2.error_summary
+
+
+def test_ensure_sandbox_image_stale_rebuild_and_build_failure(
+    monkeypatch: pytest.MonkeyPatch, mirror
+) -> None:
+    _repo, sha = mirror
+    calls: list[list[str]] = []
+
+    def fake_cli(args: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(
+                args, 0, stdout=json.dumps({"click_task_factory.dockerfile_sha256": "stale"})
+            )
+        return subprocess.CompletedProcess(args, 0, stdout="built", stderr="")
+
+    monkeypatch.setattr(sp, "_docker_cli", fake_cli)
+    tag = sp.ensure_sandbox_image(sha)
+    assert tag.endswith(sha[:12])
+    assert any(c[0] == "build" for c in calls)
+
+    def fail_build(args: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="not found")
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="apt-get failed")
+
+    monkeypatch.setattr(sp, "_docker_cli", fail_build)
+    with pytest.raises(SandboxError, match="docker build"):
+        sp.ensure_sandbox_image(sha)
+
+
+def test_cleanup_run_and_remove_worktree_retry_edges(
+    monkeypatch: pytest.MonkeyPatch, sandbox, mirror, tmp_path: Path
+) -> None:
+    repo, _ = mirror
+    with pytest.raises(ConfigError, match="invalid run_id"):
+        sp.cleanup_run(repo, "../escape")
+
+    # Non-existent run directory is a safe no-op.
+    sp.cleanup_run(repo, "run_20261129_999999")
+
+    # Exhausting OSError retries on worktree removal logs warning cleanly without crashing.
+    wt = tmp_path / ".cache" / "worktrees" / "locked-wt"
+    wt.mkdir(parents=True)
+    monkeypatch.setattr(sp.time, "sleep", lambda _sec: None)
+    monkeypatch.setattr(sp, "_rmtree", lambda _p: (_ for _ in ()).throw(OSError("busy")))
+    sp.remove_worktree(repo, wt)
+
+
 # --------------------------------------------------------------------------------------
 # Real Docker (local only: pytest -m docker)
 # --------------------------------------------------------------------------------------
