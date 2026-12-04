@@ -24,7 +24,7 @@ def test_health(client: TestClient) -> None:
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "docker": True, "harbor_version": "0.25.3",
                            "base_commit": PINNED_BASE_COMMIT,
-                           "llm_provider": "groq", "llm_model": "llama-3.3-70b-versatile",
+                           "llm_provider": "openai", "llm_model": "gpt-4o",
                            "release_tag": "8.5.1"}
 
 

@@ -13,7 +13,7 @@ Defines the tech stack, repository layout and ownership, environment setup, **fr
 | Language & packaging | Python `3.11+`, single `pyproject.toml`, `pip install -e ".[dev]"` | `task_factory` + `backend` in one project |
 | Harbor evaluation | `harbor==0.25.*` installed as an **isolated tool** (`pipx`, `uv tool`, or a dedicated venv) + Docker Engine/Desktop. **Harbor 0.25.0 needs Python ≥ 3.12** in that tool env (the factory itself stays on 3.11+). | Invoked as a CLI subprocess via `HARBOR_BIN` (ADR-12); exact version recorded in `environment.json` |
 | Stage 1 sandbox | Docker (`docker run --network none`), image built from the Harbor Dockerfile template | ADR-01 |
-| LLM client | One client, `task_factory/llm_client.py`: **Groq primary** via plain `httpx` REST + optional **Gemini fallback** via the `google-genai` SDK + `FakeLLM` for tests | **Decision D1 (final, 1 Dec):** primary `groq` / `llama-3.3-70b-versatile` (OpenAI-compatible Chat Completions over `httpx`); fallback `google-genai` / `gemini-2.5-flash`, **off by default** (`LLM_FALLBACK_ENABLED=false`) and used only after the primary fails recoverably. `google-genai` stays the single LLM SDK; do not add a Groq/OpenAI SDK. |
+| LLM client | One client, `task_factory/llm_client.py`: **OpenAI primary** via plain `httpx` REST + optional **Gemini fallback** via the `google-genai` SDK + `FakeLLM` for tests (`groq` over `httpx` REST also supported) | **Decision D1 (final, 5 Dec):** primary `openai` / `gpt-4o` (Chat Completions over `httpx`, native JSON-schema output); fallback `google-genai` / `gemini-2.5-flash`, **off by default** (`LLM_FALLBACK_ENABLED=false`) and used only after the primary fails recoverably (429/5xx/timeout, token or quota limits, invalid JSON). `google-genai` stays the single LLM SDK; do not add an OpenAI/Groq SDK. |
 | Git & analysis | `GitPython` (or `git` subprocess), stdlib `ast`, `difflib` | Worktrees, diffs, AST symbol map |
 | Backend | `fastapi`, `uvicorn`, `pydantic>=2`, `sqlalchemy>=2` (SQLite, WAL) | SSE via `StreamingResponse` (no extra lib) |
 | Frontend | React 18 + Vite + TypeScript + Tailwind + `react-diff-viewer-continued` | Talks only to the backend contract (Section 5) |
@@ -327,7 +327,7 @@ class RunResult(BaseModel):
 | `CLICK_RELEASE_TAG` | `8.5.1` | docs/evidence |
 | `PYTEST_PIN` | `9.0.2` (from click 8.5.1 `uv.lock`) | writer (Dockerfile) |
 | `UPSTREAM_CHANGES_PATH` | `artifacts/upstream/CHANGES.md` (fallback: a cached copy under `CACHE_DIR`) | analyzer (upstream guard) |
-| `LLM_PROVIDER` / `LLM_MODEL` | `groq` / `llama-3.3-70b-versatile` (D1, final) | llm_client |
+| `LLM_PROVIDER` / `LLM_MODEL` | `openai` / `gpt-4o` (D1, final; `groq` and `google-genai` also supported) | llm_client |
 | `LLM_API_KEY` | — (`SecretStr`, never logged; required in `live`/`record`) | llm_client |
 | `LLM_FALLBACK_ENABLED` | `false` | llm_client |
 | `LLM_FALLBACK_PROVIDER` / `LLM_FALLBACK_MODEL` | `google-genai` / `gemini-2.5-flash` | llm_client |
