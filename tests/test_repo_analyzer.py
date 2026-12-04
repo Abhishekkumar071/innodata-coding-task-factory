@@ -464,3 +464,16 @@ def test_parse_changelog_entries_myst_and_rst_roles(raw, expected):
 def test_parse_changelog_entries_joins_markdown_continuations():
     text = "- First line\n  second line {pr}`1`\n- Next\n\n## Version 1\n- Third\n"
     assert parse_changelog_entries(text) == ["First line second line", "Next", "Third"]
+
+
+def test_symbol_spans_cover_decorators_methods_and_conditionals():
+    from task_factory.repo_analyzer import symbol_spans
+
+    spans = symbol_spans(CORE_PY, "src/click/core.py")
+    lines = CORE_PY.split("\n")
+    start, end = spans["click.core.Context"]
+    assert lines[start - 1].startswith("class Context") and "def deep" in lines[end - 1]
+    m_start, _ = spans["click.core.Context.meta"]
+    assert lines[m_start - 1].strip() == "@property"  # decorator included
+    assert "click.core.Context.Inner.deep" in spans and "click.core.fallback" in spans
+    assert symbol_spans("def broken(:\n", "src/click/x.py") == {}
