@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from 'react'
 import type {
   TaskInspector as TaskInspectorData,
@@ -11,6 +10,7 @@ import {
   getTask,
   getTaskLogs,
   validateTask,
+  mutateTask,
   exportTask,
   type TaskLogEvidence,
 } from '../../services/api'
@@ -239,6 +239,7 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
   const [retryCount, setRetryCount] = useState(0)
 
   const [isValidating, setIsValidating] = useState(false)
+  const [isMutating, setIsMutating] = useState(false)
   const [isExporting, setIsExporting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionMessage, setActionMessage] = useState<string | null>(null)
@@ -246,7 +247,7 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
     useState<ValidationOutcome[] | null>(null)
 
   const [logSource, setLogSource] = useState<
-    'stage1' | 'harbor_nop' | 'harbor_oracle'
+    'stage1' | 'harbor_nop' | 'harbor_oracle' | `mutant_${string}`
   >('stage1')
 
   const [attemptNumber, setAttemptNumber] = useState(1)
@@ -445,6 +446,54 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
       setIsValidating(false)
     }
   }
+  // Run mutation tests
+  const handleRunMutations = async () => {
+    const confirmed = window.confirm(
+      'Run mutation tests for this task? This may take several minutes.',
+    )
+
+    if (!confirmed) return
+
+    setIsMutating(true)
+    setActionError(null)
+    setActionMessage(null)
+
+    try {
+      const result = await mutateTask(taskId)
+      setValidationResult((previous) => {
+        const existing =
+          previous ??
+          (loadedTask?.taskId === taskId ? loadedTask.data.validations : [])
+        const updated = result.filter((mutation) => mutation.mode === 'mutant')
+
+        const merged = [
+          ...existing.filter((validation) => validation.mode !== 'mutant'),
+          ...updated,
+        ]
+
+        return merged
+      })
+      setActiveTab('validation')
+
+      if (result.length === 0) {
+        setActionMessage(
+          'Mutation request completed. No mutant outcomes were returned.',
+        )
+      } else {
+        setActionMessage(
+          `Mutation testing completed. ${result.length} mutant outcomes received.`,
+        )
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : 'Mutation testing failed.',
+      )
+    } finally {
+      setIsMutating(false)
+    }
+  }
 
   if (loadedTask?.taskId !== taskId) {
     const isNotPackaged404 =
@@ -564,13 +613,13 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
                   max={999}
                   step={1}
                   value={attemptNumber}
-                  onChange={(event) =>
-                    setAttemptNumber(
-                      event.target.value === ''
-                        ? 0
-                        : Number(event.target.value),
-                    )
-                  }
+                onChange={(event) =>
+                  setAttemptNumber(
+                    event.target.value === ''
+                      ? 0
+                      : Number(event.target.value),
+                  )
+                }
                   className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm text-[var(--text)] outline-none focus:border-[var(--brand)]"
                 />
               </div>
@@ -638,7 +687,34 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
 
   const data = loadedTask.data
   const displayedValidations = validationResult ?? data.validations
+  const mutantIds = [
+    ...new Set(
+      displayedValidations
+        .filter(
+          (validation) =>
+            validation.mode === 'mutant' && validation.mutant_id !== null,
+        )
+        .map((validation) => validation.mutant_id as string),
+    ),
+  ]
+  const mutantValidations = displayedValidations.filter(
+    (validation) => validation.mode === 'mutant',
+  )
 
+  const killedMutants = mutantValidations.filter(
+    (validation) => validation.accepted,
+  ).length
+
+  const meaningfulKills = mutantValidations.filter(
+    (validation) =>
+      validation.accepted &&
+      validation.passed_regression === validation.total_regression,
+  ).length
+
+  const mutationKillRate =
+    mutantValidations.length > 0
+      ? `${((killedMutants / mutantValidations.length) * 100).toFixed(0)}%`
+      : 'N/A'
   const hasMutantIds = displayedValidations.some(
     (validation) => validation.mutant_id !== null,
   )
@@ -702,10 +778,18 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
             <button
               type="button"
               onClick={handleRerunValidation}
-              disabled={isValidating}
+              disabled={isValidating || isMutating}
               className="rounded-lg bg-[var(--brand)] px-3 py-2 text-sm font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {isValidating ? 'Running...' : 'Re-run Harbor'}
+            </button>
+            <button
+              type="button"
+              onClick={handleRunMutations}
+              disabled={isMutating || isValidating}
+              className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isMutating ? 'Running Mutations...' : 'Run Mutations'}
             </button>
           </div>
         </div>
@@ -852,6 +936,11 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
                     <option value="stage1">Stage 1 attempt</option>
                     <option value="harbor_nop">Harbor NOP</option>
                     <option value="harbor_oracle">Harbor Oracle</option>
+                    {mutantIds.map((mutantId) => (
+                      <option key={mutantId} value={`mutant_${mutantId}`}>
+                        Mutant: {mutantId}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -922,6 +1011,30 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-[var(--border)]">
+                  {mutantValidations.length > 0 && (
+                    <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="rounded-xl border border-border bg-surface-muted p-4">
+                        <p className="text-xs text-text-muted">Mutants killed</p>
+                        <p className="mt-1 text-xl font-bold text-text">
+                          {killedMutants}/{mutantValidations.length}
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-border bg-surface-muted p-4">
+                        <p className="text-xs text-text-muted">Mutation kill rate</p>
+                        <p className="mt-1 text-xl font-bold text-text">
+                          {mutationKillRate}
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-border bg-surface-muted p-4">
+                        <p className="text-xs text-text-muted">Meaningful kills</p>
+                        <p className="mt-1 text-xl font-bold text-text">
+                          {meaningfulKills}/{mutantValidations.length}
+                        </p>
+                      </div>
+                    </div>
+                  )}
                   <table className="w-full min-w-[760px] text-left text-sm">
                     <thead className="bg-[var(--surface-muted)] text-xs text-[var(--text-muted)]">
                       <tr>
@@ -977,9 +1090,13 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
                                   : 'bg-[var(--error-soft)] text-[var(--error)]'
                               }`}
                             >
-                              {validation.accepted
-                                ? 'Accepted'
-                                : 'Not accepted'}
+                              {validation.mode === 'mutant'
+                                ? validation.accepted
+                                  ? 'Killed'
+                                  : 'Survived'
+                                : validation.accepted
+                                  ? 'Accepted'
+                                  : 'Not accepted'}
                             </span>
                           </td>
                         </tr>

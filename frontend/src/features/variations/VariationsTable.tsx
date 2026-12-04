@@ -106,12 +106,36 @@ export default function VariationsTable({
   >('all')
   const [axisFilter, setAxisFilter] = useState<TaskAxis | 'all'>('all')
 
-  const totalAxes = new Set(tasks.map((task) => task.axis)).size
+  const verifiedTasks = tasks.filter(
+  (task) => task.status === 'harbor_passed',
+).length
 
-  const totalRepairs = tasks.reduce(
-    (total, task) => total + task.repair_attempts,
-    0,
-  )
+const totalAxes = new Set(tasks.map((task) => task.axis)).size
+
+const coveredAxes = new Set(tasks.map((task) => task.axis))
+
+const totalRepairs = tasks.reduce(
+  (total, task) => total + task.repair_attempts,
+  0,
+)
+
+const averageRepairs =
+  tasks.length > 0 ? (totalRepairs / tasks.length).toFixed(1) : '0'
+
+const totalMutations = tasks.reduce(
+  (total, task) => total + task.mutation_total,
+  0,
+)
+
+const totalMutationsKilled = tasks.reduce(
+  (total, task) => total + task.mutation_killed,
+  0,
+)
+
+const mutationKillRate =
+  totalMutations > 0
+    ? `${((totalMutationsKilled / totalMutations) * 100).toFixed(0)}%`
+    : 'N/A'
 
   const statusOptions = useMemo(
     () => [...new Set(tasks.map((task) => task.status))],
@@ -143,25 +167,32 @@ export default function VariationsTable({
 
   const summaryCards = [
     {
-      label: 'Total tasks',
-      value: tasks.length,
-      description: 'Tasks received from the backend',
-      icon: 'T',
-      iconStyle: 'bg-brand-soft text-brand',
+      label: 'Verified tasks',
+      value: verifiedTasks,
+      description: 'Tasks that passed Harbor validation',
+      icon: 'V',
+      iconStyle: 'bg-[var(--success-soft)] text-[var(--success)]',
     },
     {
-      label: 'Areas covered',
-      value: totalAxes,
-      description: 'Different task generation categories',
+      label: 'Area coverage',
+      value: `${totalAxes}/5`,
+      description: 'Different task generation areas covered',
       icon: 'A',
       iconStyle: 'bg-[var(--running-soft)] text-[var(--running)]',
     },
     {
-      label: 'Repair attempts',
-      value: totalRepairs,
-      description: 'Recorded across generated tasks',
+      label: 'Mutation kill rate',
+      value: mutationKillRate,
+      description: `${totalMutationsKilled} killed out of ${totalMutations} mutants`,
+      icon: 'M',
+      iconStyle: 'bg-brand-soft text-brand',
+    },
+    {
+      label: 'Average fix attempts',
+      value: averageRepairs,
+      description: 'Average repair attempts per task',
       icon: 'R',
-      iconStyle: 'bg-[var(--success-soft)] text-[var(--success)]',
+      iconStyle: 'bg-[var(--warning-soft)] text-[var(--warning)]',
     },
   ]
 
@@ -185,7 +216,7 @@ export default function VariationsTable({
       </div>
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {summaryCards.map((card) => (
           <div
             key={card.label}
@@ -214,7 +245,45 @@ export default function VariationsTable({
           </div>
         ))}
       </div>
+      {/* Axis Coverage */}
+      <div className="rounded-2xl border border-border bg-surface p-5 shadow-sm">
+        <div>
+          <h2 className="text-base font-semibold text-text">
+            Five-axis coverage
+          </h2>
+          <p className="mt-1 text-sm text-text-muted">
+            Track which coding areas have generated tasks.
+          </p>
+        </div>
 
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {taskAxes.map((axis) => {
+            const isCovered = coveredAxes.has(axis.value)
+
+            return (
+              <div
+                key={axis.value}
+                className="flex items-center gap-2 rounded-xl border border-border bg-surface-muted p-3"
+              >
+                <span
+                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                    isCovered
+                      ? 'bg-[var(--success-soft)] text-[var(--success)]'
+                      : 'bg-surface text-text-muted'
+                  }`}
+                  aria-label={isCovered ? 'Covered' : 'Not covered'}
+                >
+                  {isCovered ? '✓' : '—'}
+                </span>
+
+                <span className="text-xs font-medium text-text">
+                  {axis.label}
+                </span>
+              </div>
+            )
+          })}
+        </div>
+      </div>
       {/* Task Collection */}
       <div className="overflow-hidden rounded-2xl border border-border bg-surface shadow-sm">
         {/* Header */}
