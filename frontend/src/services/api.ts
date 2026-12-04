@@ -33,6 +33,7 @@ export type TaskLogEvidence =
   | `stage1_attempt_${number}`
   | 'harbor_nop'
   | 'harbor_oracle'
+  | `mutant_${string}`
 
 interface ApiErrorBody {
   error?: {
@@ -209,6 +210,28 @@ export function validateTask(
 
   return apiRequest<ValidationOutcome[]>(
     `/api/tasks/${encodeURIComponent(taskId)}/validate`,
+    {
+      method: 'POST',
+      signal: AbortSignal.timeout(600_000),
+    }
+  )
+}
+
+
+// Run mutation tests for a generated task
+export function mutateTask(
+  taskId: string
+): Promise<ValidationOutcome[]> {
+  if (USE_MOCKS) {
+    return Promise.resolve(
+      getMockTask(taskId).validations.filter(
+        (validation) => validation.mode === 'mutant',
+      ),
+    )
+  }
+
+  return apiRequest<ValidationOutcome[]>(
+    `/api/tasks/${encodeURIComponent(taskId)}/mutate`,
     {
       method: 'POST',
       signal: AbortSignal.timeout(600_000),

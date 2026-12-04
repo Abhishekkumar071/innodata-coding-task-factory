@@ -33,8 +33,8 @@ export const mockTasks: TaskSummary[] = [
     repair_attempts: 1,
     nop_reward: 0,
     oracle_reward: 1,
-    mutation_killed: 0,
-    mutation_total: 0,
+    mutation_killed: 2,
+    mutation_total: 3,
   },
   {
     task_id: 'task-mock-002',
@@ -137,6 +137,48 @@ const mockValidations: ValidationOutcome[] = [
     status: 'ok',
     mutant_id: null,
   },
+    {
+    task_id: 'task-mock-001',
+    mode: 'mutant',
+    reward: 0.5,
+    passed_feature: 3,
+    total_feature: 3,
+    passed_regression: 120,
+    total_regression: 120,
+    duration_sec: 12.4,
+    log_path: 'mock/mutant_mutant-001',
+    accepted: true,
+    status: 'ok',
+    mutant_id: 'mutant-001',
+  },
+  {
+    task_id: 'task-mock-001',
+    mode: 'mutant',
+    reward: 0.7,
+    passed_feature: 3,
+    total_feature: 3,
+    passed_regression: 120,
+    total_regression: 120,
+    duration_sec: 11.8,
+    log_path: 'mock/mutant_mutant-002',
+    accepted: true,
+    status: 'ok',
+    mutant_id: 'mutant-002',
+  },
+  {
+    task_id: 'task-mock-001',
+    mode: 'mutant',
+    reward: 1,
+    passed_feature: 3,
+    total_feature: 3,
+    passed_regression: 120,
+    total_regression: 120,
+    duration_sec: 10.6,
+    log_path: 'mock/mutant_mutant-003',
+    accepted: false,
+    status: 'ok',
+    mutant_id: 'mutant-003',
+  },
 ]
 
 export const mockTaskInspector: TaskInspector = {
@@ -197,9 +239,24 @@ Expected reward: 1.0
 Feature tests: 3 passed
 Regression tests: 120 passed
 `,
+    'mutant_mutant-001': `Mutation validation: mutant-001
+Status: ok
+Result: KILLED
+Reward: 0.5
+Passed regression tests: 120/120`,
+
+  'mutant_mutant-002': `Mutation validation: mutant-002
+Status: ok
+Result: KILLED
+Reward: 0.7
+Passed regression tests: 120/120`,
+
+  'mutant_mutant-003': `Mutation validation: mutant-003
+Status: ok
+Result: SURVIVED
+Reward: 1.0
+Passed regression tests: 120/120`,
 }
-
-
 
 export function getMockTask(taskId: string): TaskInspector {
   if (taskId === 'task-mock-001') {
@@ -231,10 +288,12 @@ This preview is demonstration data, not an actual implementation specification.
 `,
       fail_to_pass: [],
       pass_to_pass: [],
-      validations: mockValidations.map((validation) => ({
-        ...validation,
-        task_id: 'task-mock-002',
-      })),
+      validations: mockValidations
+        .filter((validation) => validation.mode !== 'mutant')
+        .map((validation) => ({
+          ...validation,
+          task_id: 'task-mock-002',
+        })),
       package_path: 'mock/artifacts/tasks/task-mock-002',
     }
   }
@@ -264,8 +323,29 @@ This is demonstration data only. Actual task instructions are not available.
     }
   }
 
+  const task = mockTasks.find((item) => item.task_id === taskId)
+
+  if (!task) {
+    throw new Error(`Mock task not found: ${taskId}`)
+  }
+
   return {
-    ...mockTaskInspector,
+    task_toml: `[task]
+id = "${task.task_id}"
+title = "${task.title}"
+difficulty = "${task.difficulty}"
+`,
+    instruction_md: `# Task: ${task.title}
+
+Mock preview only. Actual task instructions are not available.
+
+Target files:
+${task.target_files.map((file) => `- ${file}`).join('\n')}
+`,
+    solution_patch: '# No solution patch available in mock data.',
+    feature_test_code: '# No feature test implementation available in mock data.',
+    fail_to_pass: [],
+    pass_to_pass: [],
     validations: [],
     package_path: null,
   }
