@@ -691,3 +691,127 @@ def test_reindex_survives_unreadable_run_files(seeded: TestClient) -> None:
     assert counts["tasks"] == 1 and counts["packages"] == 1
     tasks = seeded.get("/api/tasks").json()
     assert [t["task_id"] for t in tasks] == [TASK_ID] and tasks[0]["status"] == "harbor_passed"
+
+
+def test_runs_endpoint_validation_and_sse_last_event_id_fallback(seeded: TestClient) -> None:
+    bad_sha = seeded.post("/api/runs", json={"base_commit": "a" * 40})
+    assert bad_sha.status_code == 400 and bad_sha.json()["error"]["type"] == "ConfigError"
+
+    assert seeded.get("/api/runs/bad-id").status_code == 400
+    assert seeded.get("/api/runs/run_20200101_000000").status_code == 404
+
+    with seeded.stream(
+        "GET", f"/api/runs/{SEED_RUN}/events", headers={"Last-Event-ID": "not-an-int"}
+    ) as resp:
+        body = "".join(resp.iter_text())
+    assert resp.status_code == 200
+    assert "id: 1\n" in body and "id: 2\n" in body
+
+
+def test_task_logs_outside_artifacts_rejected_and_mutant_fallback(
+    client: TestClient, sample_synthesized_task: SynthesizedTask, tmp_path: Path
+) -> None:
+    _package_only(sample_synthesized_task)
+    database.reindex_from_artifacts()
+
+    # Package without run_id cannot resolve Stage 1 attempts.
+    no_s1 = client.get(f"/api/tasks/{TASK_ID}/logs/stage1_attempt_1")
+    assert no_s1.status_code == 404
+
+    # Paths outside ARTIFACTS_DIR in DB log_path are refused (must not leak host files).
+    outside = tmp_path / "secret.log"
+    outside.write_text("TOP SECRET", encoding="utf-8")
+    database.add_validations(
+        client.service.engine,  # type: ignore[attr-defined]
+        [_outcome("harbor_nop", 0.0, log_path=str(outside))],
+    )
+    escape_resp = client.get(f"/api/tasks/{TASK_ID}/logs/harbor_nop")
+    assert escape_resp.status_code == 404 and "TOP SECRET" not in escape_resp.text
+
+    # Fallback to artifacts/validation_evidence/<task_id>/mutant_<id>/pytest.log works.
+    mutant_dir = Path("artifacts/validation_evidence") / TASK_ID / "mutant_m01"
+    mutant_dir.mkdir(parents=True, exist_ok=True)
+    (mutant_dir / "pytest.log").write_text("mutant pytest log\n", encoding="utf-8")
+    mutant_resp = client.get(f"/api/tasks/{TASK_ID}/logs/mutant_m01")
+    assert mutant_resp.status_code == 200 and "mutant pytest log" in mutant_resp.text
+
+
+def test_task_detail_skips_malformed_precheck_json(seeded: TestClient) -> None:
+    attempts_dir = pipeline.run_dir_for(SEED_RUN) / "tasks" / TASK_ID / "attempts"
+    (attempts_dir / "a2").mkdir(parents=True)
+    (attempts_dir / "a2" / "precheck.json").write_text("{corrupt", encoding="utf-8")
+    (attempts_dir / "a3").mkdir(parents=True)
+    (attempts_dir / "a3" / "precheck.json").write_text(
+        json.dumps({"oracle_passed": {"bad": 1}}), encoding="utf-8"
+    )
+    resp = seeded.get(f"/api/tasks/{TASK_ID}")
+    assert resp.status_code == 200 and resp.json()["stage1_attempts"] == []
+
+
+def test_service_worker_non_factory_error_and_action_failure_release_lock(
+    client: TestClient, sample_synthesized_task: SynthesizedTask
+) -> None:
+    from task_factory.errors import HarborError
+
+    done = threading.Event()
+
+    def crash_run(cfg, on_event, run_id=None, tasks_dir=None):  # type: ignore[no-untyped-def]
+        try:
+            raise RuntimeError("unexpected crash")
+        finally:
+            done.set()
+
+    client.service._run_fn = crash_run  # type: ignore[attr-defined]
+    created = client.post("/api/runs", json={"base_commit": PINNED_BASE_COMMIT})
+    assert created.status_code == 202
+    run_id = created.json()["run_id"]
+    assert done.wait(timeout=5)
+    # Wait briefly for worker thread finally-block to finish updating DB and clearing _busy.
+    for _ in range(50):
+        run = client.get(f"/api/runs/{run_id}").json()
+        if run["status"] == "failed":
+            break
+        threading.Event().wait(0.02)
+    assert run["status"] == "failed" and "RuntimeError: unexpected crash" in run["error"]
+    assert not client.service.is_active(run_id)  # type: ignore[attr-defined]
+
+    # Action failure (validate_task / mutate_task) returns 500, logs failed run, and releases lock.
+    _package_only(sample_synthesized_task)
+    database.reindex_from_artifacts()
+
+    def boom_action(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise HarborError("harbor exploded")
+
+    client.service._validate_fn = boom_action  # type: ignore[attr-defined]
+    resp = client.post(f"/api/tasks/{TASK_ID}/validate")
+    assert resp.status_code == 500 and resp.json()["error"]["type"] == "HarborError"
+    assert pipeline.active_lock() is None
+
+    # Subsequent run/mutate call is not blocked by stale _busy flag.
+    client.service._mutate_fn = lambda *_a, **_k: [_outcome("mutant", 0.5, mutant_id="m01")]  # type: ignore[attr-defined]
+    ok = client.post(f"/api/tasks/{TASK_ID}/mutate")
+    assert ok.status_code == 200
+
+
+def test_on_event_corrupt_state_and_database_edge_cases(
+    seeded: TestClient, tmp_path: Path
+) -> None:
+    state_file = pipeline.run_dir_for(SEED_RUN) / "tasks" / TASK_ID / "state.json"
+    state_file.write_text("{corrupt state", encoding="utf-8")
+
+    event = RunEvent(
+        seq=100,
+        run_id=SEED_RUN,
+        stage="package",
+        task_id=TASK_ID,
+        message="packaged",
+        timestamp=datetime.now(UTC),
+        data={"status": "packaged"},
+    )
+    seeded.service._on_event(event)  # type: ignore[attr-defined]
+
+    engine = seeded.service.engine  # type: ignore[attr-defined]
+    assert database.replace_mutant_validations(
+        engine, "click-99-unknown", [_outcome("mutant", 0.5, mutant_id="m01")]
+    ) is None
+    assert database.index_run(engine, "run_20261129_235959") == 0
