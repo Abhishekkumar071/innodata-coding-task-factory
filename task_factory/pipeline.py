@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -680,7 +681,19 @@ def _execute(cfg: RunConfig, run_id: str, run_dir: Path, out_dir: Path, sink: Ev
 
     # 9. Evidence ------------------------------------------------------------------------
     if cfg.run_harbor:
-        summary_path = _dep("harbor_runner").write_evidence_summary(result)
+        runner = _dep("harbor_runner")
+        evidence_bps = [
+            bp for bp in accepted_bps if bp.task_id in {r.task_id for r in succeeded}
+        ] or accepted_bps
+        sig = inspect.signature(runner.write_evidence_summary)
+        accepts_bps = "blueprints" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        summary_path = (
+            runner.write_evidence_summary(result, blueprints=evidence_bps)
+            if accepts_bps
+            else runner.write_evidence_summary(result)
+        )
         result = result.model_copy(update={"summary_path": str(summary_path)})
         sink.emit("run", "evidence summary written", data={"summary_path": str(summary_path)})
     else:
