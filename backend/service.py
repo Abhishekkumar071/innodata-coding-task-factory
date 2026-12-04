@@ -101,7 +101,9 @@ class RunService:
         if event.task_id and ("status" in event.data or event.stage == "mutate"):
             try:
                 record = pipeline.load_state(pipeline.run_dir_for(event.run_id), event.task_id)
-            except FactoryError:
+            except (FactoryError, OSError, ValueError) as exc:
+                logger.warning("ignoring unreadable state for %s/%s: %s",
+                               event.run_id, event.task_id, exc)
                 record = None
             if record is not None:
                 database.upsert_task(self.engine, record)
