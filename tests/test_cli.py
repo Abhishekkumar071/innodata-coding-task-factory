@@ -294,3 +294,51 @@ def test_doctor_and_validate_run_without_api_key(
     ])
     code, val_out, _ = _run(capsys, "validate", "--tasks", str(sample_task_dir.parent))
     assert code == 0 and val_out["ok"]
+
+
+def test_doctor_reports_config_error(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    from task_factory.errors import ConfigError
+
+    monkeypatch.setattr(cli, "_probe", lambda _args: (True, "ok"))
+    monkeypatch.setattr(cli, "get_settings", lambda: (_ for _ in ()).throw(ConfigError("bad env")))
+    code, out, _ = _run(capsys, "doctor")
+    assert code == 1 and "config" in out["failed"]
+    cfg_check = next(c for c in out["checks"] if c["name"] == "config")
+    assert not cfg_check["ok"] and "bad env" in cfg_check["detail"]
+
+
+def test_report_tolerates_corrupt_run_json(capsys) -> None:
+    run_dir = pipeline.run_dir_for("run_20261129_010102")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text("{corrupt json", encoding="utf-8")
+    code, out, _ = _run(capsys, "report")
+    assert code == 0 and out["runs"][0] == {
+        "run_id": "run_20261129_010102",
+        "status": "unreadable",
+        "kind": "generate",
+        "tasks": 0,
+        "statuses": [],
+    }
+
+
+def test_validate_propagates_harbor_error(
+    capsys, monkeypatch: pytest.MonkeyPatch, sample_task_dir: Path
+) -> None:
+    from task_factory.errors import HarborError
+
+    def boom(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise HarborError("harbor binary crashed")
+
+    monkeypatch.setattr(pipeline, "validate_existing", boom)
+    code, out, err = _run(capsys, "validate", "--tasks", str(sample_task_dir.parent))
+    assert code == 1 and out is None and "HarborError: harbor binary crashed" in err
+
+
+def test_main_keyboard_interrupt_returns_130(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupt(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pipeline, "run_pipeline", interrupt)
+    code = cli.main(["generate"])
+    captured = capsys.readouterr()
+    assert code == 130 and "interrupted" in captured.err
