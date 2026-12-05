@@ -602,6 +602,13 @@ def _execute(cfg: RunConfig, run_id: str, run_dir: Path, out_dir: Path, sink: Ev
             _write_json(evidence_baseline, baseline.model_dump(mode="json"))
         sink.emit("baseline", "baseline reused from checkpoint",
                   data={"pass_to_pass": len(baseline.pass_to_pass)})
+    elif (cached_baseline := _load_cached_baseline(evidence_baseline, cfg.base_commit)) is not None:
+        baseline = cached_baseline
+        _write_json(baseline_file, baseline.model_dump(mode="json"))
+        sink.emit("baseline", "baseline reused for pinned commit",
+                  data={"pass_to_pass": len(baseline.pass_to_pass),
+                        "excluded": len(baseline.excluded),
+                        "duration_sec": baseline.duration_sec})
     else:
         sink.emit("baseline", "running the clean suite 3x in the sandbox")
         baseline = sandbox_precheck.collect_baseline(Path(mirror), cfg.base_commit, runs=3)
@@ -763,11 +770,12 @@ def _process_task(state: _RunState, bp: FeatureBlueprint) -> TaskRecord:
 
     task_dir = _task_dir(state.run_dir, task_id)
     synthesized_file = task_dir / "synthesized.json"
+    progress = {"repair_attempts": record.repair_attempts}
     try:
         # Synthesize (+ Stage 1 inside the synthesizer's repair loop) ----------------------
         if record.status in (TaskStatus.PROPOSED, TaskStatus.SYNTHESIZED) \
                 or not synthesized_file.is_file():
-            task = _synthesize(state, bp)
+            task = _synthesize(state, bp, progress)
             problem = _stage1_problem(task, state.baseline)
             if problem:
                 return _transition(state, record, TaskStatus.PRECHECK_FAILED, "precheck",
@@ -828,11 +836,31 @@ def _process_task(state: _RunState, bp: FeatureBlueprint) -> TaskRecord:
         return _transition(state, record, status, "synthesize" if status ==
                            TaskStatus.PRECHECK_FAILED else "package", f"task rejected: "
                            f"{type(exc).__name__}", level="error", error=message,
+                           repair_attempts=progress["repair_attempts"],
                            reject_reason=message)
 
 
-def _synthesize(state: _RunState, bp: FeatureBlueprint) -> SynthesizedTask:
+def _load_cached_baseline(path: Path, base_commit: str) -> BaselineResult | None:
+    """Return a previously validated baseline matching ``base_commit`` with pass_to_pass IDs."""
+    if not path.is_file():
+        return None
+    try:
+        cached = BaselineResult.model_validate(_read_json(path))
+    except (OSError, ValueError, ValidationError):
+        return None
+    if cached.base_commit != base_commit or not cached.pass_to_pass:
+        return None
+    return cached
+
+
+def _synthesize(state: _RunState, bp: FeatureBlueprint,
+                progress: dict[str, int] | None = None) -> SynthesizedTask:
     def emit(level: str, message: str) -> None:
+        if progress is not None:
+            match = re.match(r"^generation\s+(\d+)/", message)
+            if match:
+                progress["repair_attempts"] = max(
+                    progress["repair_attempts"], int(match.group(1)) - 1)
         lvl: EventLevel = level if level in ("info", "warn", "error") else "info"  # type: ignore[assignment]
         state.sink.emit("synthesize", message, task_id=bp.task_id, level=lvl)
 
