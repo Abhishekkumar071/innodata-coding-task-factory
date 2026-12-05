@@ -50,8 +50,10 @@ Axis definitions (use the slug verbatim in the `axis` field):
   `ParamType` or a parameter-level rule.
 - `command-routing`: command & group routing (`core.py` Command/Group, `decorators.py`).
   Changes which code runs or in what order: dispatch, resolution, callback lifecycle.
-- `formatting-termui`: help & terminal formatting (`formatting.py`, `termui.py`). Changes
-  rendered help/usage/terminal output, asserted via exact output strings.
+- `formatting-termui`: help & terminal formatting (`formatting.py`, `termui.py`, `core.py`
+  `Command.format_help` / `Context.make_formatter`). Changes rendered help/usage/terminal
+  output, asserted via exact output strings. Avoid modifying `HelpFormatter.write` directly in
+  ways that break plain `HelpFormatter.write_text` or inject sections when not configured.
 - `context-envvar`: context & value-source resolution (`core.py` Context, `globals.py`).
   Changes value-source precedence or propagation, asserted via `ParameterSource` or resolved
   values.

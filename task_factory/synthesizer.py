@@ -206,7 +206,6 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
         early_issues = instruction_issues(response.instruction_md, candidate.feature_test_code,
                                           new_names, ctx.click_source)
 
-        strength = measure_strength(candidate.feature_test_code)
         result: PrecheckResult | None = None
         for full_suite in (False, True):
             stage1_no += 1
@@ -217,15 +216,16 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
             if not stage1_passed(result):
                 break
         assert result is not None
-        floor = strength if floor is None else FeatureTestStrength(
-            max(floor.tests, strength.tests), max(floor.asserts, strength.asserts))
+        effective, valid_f2p = _effective_strength(candidate.feature_test_code, result)
+        floor = effective if floor is None else FeatureTestStrength(
+            max(floor.tests, effective.tests), max(floor.asserts, effective.asserts))
         if result.fail_to_pass and len(result.fail_to_pass) < f2p_floor:
             problems = [f"weakened tests: {len(result.fail_to_pass)} collected feature tests "
                         f"< {f2p_floor} in an earlier attempt; restore the removed tests"]
             feedback, previous = _join(problems + early_issues), (response, files)
             emit("warn", problems[0])
             continue
-        f2p_floor = max(f2p_floor, len(result.fail_to_pass))
+        f2p_floor = max(f2p_floor, valid_f2p)
         if not stage1_passed(result):
             problems = [stage1_feedback(result)]
             feedback, previous = _join(problems + early_issues), (response, files)
@@ -411,15 +411,17 @@ def apply_edits(edits: Sequence[SourceEdit], snapshot: RepoSnapshot,
             files[path] = content.replace(search, replace, 1)
             continue
         if count > 1:
+            hints = _duplicate_hints(content, search, loose=False)
             problems.append(f"{label}: search text matches {count} locations; include more "
-                            "surrounding lines so it matches exactly one")
+                            f"surrounding lines so it matches exactly one.{hints}")
             continue
         loose = _loose_replace(content, search, replace)
         if isinstance(loose, str):
             files[path] = loose
         elif loose > 1:
+            hints = _duplicate_hints(content, search, loose=True)
             problems.append(f"{label}: search text matches {loose} locations; include more "
-                            "surrounding lines so it matches exactly one")
+                            f"surrounding lines so it matches exactly one.{hints}")
         else:
             problems.append(f"{label}: search text not found. {_closest_hint(content, search)} "
                             "Copy the search text exactly from the file shown (indentation "
@@ -442,6 +444,35 @@ def _loose_replace(content: str, search: str, replace: str) -> str | int:
     block = "".join(lines[start:start + size])
     new_block = replace.strip("\n") + ("\n" if block.endswith("\n") else "")
     return "".join(lines[:start]) + new_block + "".join(lines[start + size:])
+
+
+def _duplicate_hints(content: str, search: str, *, loose: bool = False) -> str:
+    """Line numbers and short context snippets for duplicate search matches (up to 3)."""
+    lines = content.split("\n")
+    block_len = max(1, len(search.strip("\n").split("\n")))
+    starts: list[int] = []
+    if loose:
+        wanted = [line.rstrip() for line in search.strip("\n").split("\n")]
+        stripped = [line.rstrip() for line in lines]
+        starts = [i for i in range(len(lines) - len(wanted) + 1)
+                  if stripped[i:i + len(wanted)] == wanted]
+    else:
+        pos = 0
+        while len(starts) < 3:
+            idx = content.find(search, pos)
+            if idx < 0:
+                break
+            starts.append(content[:idx].count("\n"))
+            pos = idx + max(1, len(search))
+    if not starts:
+        return ""
+    snippets: list[str] = []
+    for start in starts[:3]:
+        lo = max(0, start - 2)
+        hi = min(len(lines), start + block_len + 2)
+        excerpt = "\n".join(f"  {ln + 1}: {lines[ln]}" for ln in range(lo, hi))
+        snippets.append(f"Match around line {start + 1}:\n{excerpt}")
+    return "\n" + "\n".join(snippets)
 
 
 def _closest_hint(content: str, search: str) -> str:
@@ -550,15 +581,38 @@ def _added_lines(base_of: dict[str, str], changed: dict[str, str]) -> tuple[list
     return added, count
 
 
+def _count_asserts(node: ast.AST) -> int:
+    """Count ``assert`` statements and ``pytest.raises`` calls inside an AST subtree."""
+    return (sum(1 for n in ast.walk(node) if isinstance(n, ast.Assert))
+            + sum(1 for n in ast.walk(node) if isinstance(n, ast.Call) and _is_raises(n)))
+
+
 def measure_strength(test_code: str) -> FeatureTestStrength:
     """Number of top-level test functions and assertions (``assert`` + ``pytest.raises``)."""
     tree = ast.parse(test_code)
     tests = sum(1 for n in tree.body
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and n.name.startswith("test"))
-    asserts = sum(1 for n in ast.walk(tree) if isinstance(n, ast.Assert))
-    asserts += sum(1 for n in ast.walk(tree) if isinstance(n, ast.Call) and _is_raises(n))
-    return FeatureTestStrength(tests, asserts)
+    return FeatureTestStrength(tests, _count_asserts(tree))
+
+
+def _effective_strength(test_code: str, result: PrecheckResult) -> tuple[FeatureTestStrength, int]:
+    """Strength floor excluding tests that passed on base (never tested the feature)."""
+    full = measure_strength(test_code)
+    total_f2p = len(result.fail_to_pass)
+    if result.base_summary is None or result.base_feature_failed:
+        return full, total_f2p
+    not_failing = {_test_name(n).split("::")[-1]
+                   for n in (set(result.fail_to_pass) - set(result.base_summary.f2p_not_passed))}
+    if not not_failing:
+        return full, total_f2p
+    tree = ast.parse(test_code)
+    kept = [n for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name.startswith("test") and n.name not in not_failing]
+    valid_asserts = sum(_count_asserts(fn) for fn in kept)
+    valid_f2p = max(0, total_f2p - len(not_failing))
+    return FeatureTestStrength(len(kept), valid_asserts), valid_f2p
 
 
 _BUILTINS = frozenset(dir(builtins)) | {"__name__", "__file__", "__doc__", "__package__",
@@ -979,6 +1033,9 @@ def stage1_feedback(result: PrecheckResult) -> str:
         if regressions:
             lines.append("Existing click tests BROKEN by your edits (they must keep passing): "
                          + ", ".join(regressions[:10]))
+            if len(regressions) >= 5:
+                lines.append("Many existing tests broke: avoid changing default behaviour when "
+                             "the new feature is not enabled.")
         lines.append(_failure_details(log_dir / "oracle" / "pytest.log" if log_dir else None,
                                       failing + regressions))
         sections.append("\n".join(line for line in lines if line))
@@ -992,7 +1049,9 @@ def stage1_feedback(result: PrecheckResult) -> str:
             if not_failing:
                 lines.append("These feature tests PASS on the original code, so they do not test "
                              "the new feature; make each one depend on the new behaviour: "
-                             + ", ".join(_test_name(n) for n in not_failing))
+                             + ", ".join(_test_name(n) for n in not_failing)
+                             + " (rewrite them to require the new feature, or replace/remove "
+                               "unchanged-compatibility tests).")
             if base.p2p_not_passed:
                 lines.append("Existing click tests fail on the original code while your test "
                              "module is present (side effects at import time?): "

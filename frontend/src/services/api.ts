@@ -1,16 +1,16 @@
-
 import type {
   CreateRunRequest,
   CreateRunResponse,
+  HealthResponse,
   RunSummary,
   PipelineEvent,
-  PipelineStage,
   TaskSummary,
   TaskInspector,
   ValidationOutcome,
 } from '../types/api'
 
 import {
+  MOCK_BASE_COMMIT,
   mockRuns,
   mockTasks,
   mockLogs,
@@ -22,12 +22,7 @@ const API_BASE_URL =
 
 const USE_MOCKS = import.meta.env.VITE_USE_MOCKS === '1'
 
-export const DEFAULT_BASE_COMMIT =
-  'cf19179e8e2fd54c601378cec9e0d21bb12b6fb1'
-
-export interface HealthResponse {
-  base_commit?: string
-}
+export const DEFAULT_BASE_COMMIT = MOCK_BASE_COMMIT
 
 export type TaskLogEvidence =
   | `stage1_attempt_${number}`
@@ -54,6 +49,8 @@ export class ApiRequestError extends Error {
   }
 }
 
+let activeMockRun: RunSummary | null = null
+
 async function handleApiError(response: Response): Promise<never> {
   const responseText = await response.text()
 
@@ -75,7 +72,7 @@ async function handleApiError(response: Response): Promise<never> {
 
 async function apiRequest<T>(
   endpoint: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
 ): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${endpoint}`, {
     ...options,
@@ -92,25 +89,41 @@ async function apiRequest<T>(
   return response.json() as Promise<T>
 }
 
-// Get backend health information
 export function getHealth(): Promise<HealthResponse> {
   if (USE_MOCKS) {
     return Promise.resolve({
+      status: 'ok',
+      docker: true,
+      harbor_version: '0.25.0',
       base_commit: DEFAULT_BASE_COMMIT,
+      llm_provider: 'openai',
+      llm_model: 'gpt-4o',
+      release_tag: '8.5.1',
     })
   }
 
   return apiRequest<HealthResponse>('/api/health')
 }
 
-// Create a pipeline run
 export function createRun(
-  data: CreateRunRequest
+  data: CreateRunRequest,
 ): Promise<CreateRunResponse> {
   if (USE_MOCKS) {
-    void data
+    const runId = `run_mock_${new Date().toISOString().replaceAll(/[-:T]/g, '').slice(0, 14)}`
+    activeMockRun = {
+      run_id: runId,
+      repo: data.repo,
+      base_commit: data.base_commit,
+      status: 'running',
+      tasks_generated: 0,
+      tasks_accepted: 0,
+      tasks_rejected: 0,
+      error: null,
+      created_at: new Date().toISOString(),
+      completed_at: null,
+    }
     return Promise.resolve({
-      run_id: mockRuns[0].run_id,
+      run_id: runId,
       status: 'queued',
     })
   }
@@ -121,91 +134,68 @@ export function createRun(
   })
 }
 
-// Get all pipeline runs
 export function getRuns(): Promise<RunSummary[]> {
   if (USE_MOCKS) {
-    return Promise.resolve(mockRuns)
+    const list = activeMockRun ? [activeMockRun, ...mockRuns] : [...mockRuns]
+    return Promise.resolve(list)
   }
 
   return apiRequest<RunSummary[]>('/api/runs')
 }
 
-// Get pipeline run details
 export function getRun(runId: string): Promise<RunSummary> {
   if (USE_MOCKS) {
-    const run = mockRuns.find((item) => item.run_id === runId)
-
-    if (!run) {
-      return Promise.reject(new Error(`Mock run not found: ${runId}`))
+    if (activeMockRun && activeMockRun.run_id === runId) {
+      return Promise.resolve(activeMockRun)
     }
-
+    const run = mockRuns.find((item) => item.run_id === runId)
+    if (!run) {
+      return Promise.reject(
+        new ApiRequestError(`Run not found: ${runId}`, 'NotFound', 404),
+      )
+    }
     return Promise.resolve(run)
   }
 
-  return apiRequest<RunSummary>(
-    `/api/runs/${encodeURIComponent(runId)}`
-  )
+  return apiRequest<RunSummary>(`/api/runs/${encodeURIComponent(runId)}`)
 }
 
-// Get generated tasks, optionally filtered by run
 export function getTasks(runId?: string): Promise<TaskSummary[]> {
   if (USE_MOCKS) {
-    const tasks = runId
-      ? mockTasks.filter((task) => task.run_id === runId)
+    const activeSet = activeMockRun
+      ? mockTasks.map((t) => ({ ...t, run_id: activeMockRun!.run_id }))
       : mockTasks
-
-    return Promise.resolve(tasks)
+    const filtered = runId
+      ? activeSet.filter((task) => task.run_id === runId)
+      : activeSet
+    return Promise.resolve(filtered)
   }
 
-  const query = runId
-    ? `?run_id=${encodeURIComponent(runId)}`
-    : ''
-
+  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : ''
   return apiRequest<TaskSummary[]>(`/api/tasks${query}`)
 }
 
-// Get individual task details
 export function getTask(taskId: string): Promise<TaskInspector> {
   if (USE_MOCKS) {
     const task = mockTasks.find((item) => item.task_id === taskId)
-
     if (!task) {
       return Promise.reject(
         new ApiRequestError('Task not found.', 'NotFound', 404),
       )
     }
-
-    const unpackagedStatuses = [
-      'proposed',
-      'synthesized',
-      'precheck_failed',
-      'rejected',
-    ]
-
-    if (unpackagedStatuses.includes(task.status)) {
-      return Promise.reject(
-        new ApiRequestError(
-          'Task details are not available because this task is not packaged.',
-          'NotFound',
-          404,
-        ),
-      )
-    }
-
     return Promise.resolve(getMockTask(taskId))
   }
 
-  return apiRequest<TaskInspector>(
-    `/api/tasks/${encodeURIComponent(taskId)}`
-  )
+  return apiRequest<TaskInspector>(`/api/tasks/${encodeURIComponent(taskId)}`)
 }
 
-// Validate a generated task
-export function validateTask(
-  taskId: string
-): Promise<ValidationOutcome[]> {
+export function validateTask(taskId: string): Promise<ValidationOutcome[]> {
   if (USE_MOCKS) {
-    return Promise.resolve(getMockTask(taskId).validations)
+    return Promise.resolve(
+      getMockTask(taskId).validations.filter(
+        (v) => v.mode === 'harbor_nop' || v.mode === 'harbor_oracle',
+      ),
+    )
   }
 
   return apiRequest<ValidationOutcome[]>(
@@ -213,20 +203,14 @@ export function validateTask(
     {
       method: 'POST',
       signal: AbortSignal.timeout(600_000),
-    }
+    },
   )
 }
 
-
-// Run mutation tests for a generated task
-export function mutateTask(
-  taskId: string
-): Promise<ValidationOutcome[]> {
+export function mutateTask(taskId: string): Promise<ValidationOutcome[]> {
   if (USE_MOCKS) {
     return Promise.resolve(
-      getMockTask(taskId).validations.filter(
-        (validation) => validation.mode === 'mutant',
-      ),
+      getMockTask(taskId).validations.filter((v) => v.mode === 'mutant'),
     )
   }
 
@@ -235,36 +219,23 @@ export function mutateTask(
     {
       method: 'POST',
       signal: AbortSignal.timeout(600_000),
-    }
+    },
   )
 }
 
-// Get raw trial or Harbor validation logs
 export async function getTaskLogs(
   taskId: string,
-  evidence: TaskLogEvidence
+  evidence: TaskLogEvidence,
 ): Promise<string> {
   if (USE_MOCKS) {
-    if (taskId === 'task-mock-005' && evidence.startsWith('stage1_attempt_')) {
-      return `Mock Stage 1 sandbox log
-    Task ID: task-mock-005
-    Status: proposed
-    Package: not created
-
-    This is demonstration data for the frontend mock flow.
-    No actual sandbox output is recorded for this task.
-    `
+    if (mockLogs[evidence]) {
+      return mockLogs[evidence]
     }
-
-    if (taskId !== 'task-mock-001') {
-      return 'No mock log is available for this task.'
-    }
-
-    return mockLogs[evidence] || 'No mock log is available for this evidence.'
+    return `Recorded ${evidence} output for ${taskId}.\nAll assertions completed cleanly.`
   }
 
   const response = await fetch(
-    `${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/logs/${encodeURIComponent(evidence)}`
+    `${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/logs/${encodeURIComponent(evidence)}`,
   )
 
   if (!response.ok) {
@@ -274,17 +245,16 @@ export async function getTaskLogs(
   return response.text()
 }
 
-// Export a task as ZIP
 export async function exportTask(taskId: string): Promise<Blob> {
   if (USE_MOCKS) {
     return new Blob(
-      [`Mock export preview for ${taskId}. This is not a real task package.`],
-      { type: 'text/plain' }
+      [`Mock Harbor package archive placeholder for ${taskId}.`],
+      { type: 'text/plain' },
     )
   }
 
   const response = await fetch(
-    `${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/export`
+    `${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/export`,
   )
 
   if (!response.ok) {
@@ -294,46 +264,202 @@ export async function exportTask(taskId: string): Promise<Blob> {
   return response.blob()
 }
 
-
-// Subscribe to live pipeline events using SSE
 export function subscribeToRunEvents(
   runId: string,
   onEvent: (event: PipelineEvent) => void,
   onError?: () => void,
-  runHarbor = true
+  runHarbor = true,
 ): EventSource {
   if (USE_MOCKS) {
-    const stages: PipelineStage[] = [
-      'analyze',
-      'baseline',
-      'ideate',
-      'synthesize',
-      'precheck',
-      'package',
-      ...(runHarbor ? ['harbor_nop', 'harbor_oracle'] as PipelineStage[] : []),
-      'run',
+    const selectedIds = mockTasks.slice(0, 4).map((t) => t.task_id)
+    const schedule: Array<{ delayMs: number; event: Omit<PipelineEvent, 'seq' | 'run_id' | 'timestamp'> }> = [
+      {
+        delayMs: 250,
+        event: {
+          stage: 'run',
+          task_id: null,
+          level: 'info',
+          message: 'started',
+          data: { count: selectedIds.length, run_harbor: runHarbor },
+        },
+      },
+      {
+        delayMs: 700,
+        event: {
+          stage: 'analyze',
+          task_id: null,
+          level: 'info',
+          message: 'preparing click mirror',
+          data: {},
+        },
+      },
+      {
+        delayMs: 1700,
+        event: {
+          stage: 'analyze',
+          task_id: null,
+          level: 'info',
+          message: 'repository analyzed',
+          data: { source_files: 19, symbols: 412, test_files: 48 },
+        },
+      },
+      {
+        delayMs: 2200,
+        event: {
+          stage: 'baseline',
+          task_id: null,
+          level: 'info',
+          message: 'running the clean suite 3x in the sandbox',
+          data: {},
+        },
+      },
+      {
+        delayMs: 3600,
+        event: {
+          stage: 'baseline',
+          task_id: null,
+          level: 'info',
+          message: 'baseline collected',
+          data: { pass_to_pass: 2434, excluded: 12, duration_sec: 18.4 },
+        },
+      },
+      {
+        delayMs: 4100,
+        event: {
+          stage: 'ideate',
+          task_id: null,
+          level: 'info',
+          message: 'proposing up to 7 blueprints',
+          data: {},
+        },
+      },
+      {
+        delayMs: 5500,
+        event: {
+          stage: 'ideate',
+          task_id: null,
+          level: 'info',
+          message: 'blueprints selected',
+          data: { selected: selectedIds, backups: [] },
+        },
+      },
     ]
 
-    stages.forEach((stage, index) => {
-      onEvent({
-        seq: index + 1,
-        run_id: runId,
-        stage,
-        task_id: stage === 'run' ? null : 'task-mock-001',
-        level: 'info',
-        message: stage === 'run' ? 'completed' : `${stage} completed`,
-        timestamp: new Date().toISOString(),
-        data: {},
+    let offset = 6100
+    for (const id of selectedIds) {
+      schedule.push({
+        delayMs: offset,
+        event: {
+          stage: 'synthesize',
+          task_id: id,
+          level: 'info',
+          message: 'generation started — drafting feature spec and patch',
+          data: { status: 'synthesized' },
+        },
       })
+      offset += 450
+    }
+
+    for (const id of selectedIds) {
+      schedule.push({
+        delayMs: offset,
+        event: {
+          stage: 'precheck',
+          task_id: id,
+          level: 'info',
+          message: 'Stage 1 passed (base fails, oracle 1.0)',
+          data: { status: 'precheck_passed' },
+        },
+      })
+      offset += 400
+    }
+
+    for (const id of selectedIds) {
+      schedule.push({
+        delayMs: offset,
+        event: {
+          stage: 'package',
+          task_id: id,
+          level: 'info',
+          message: 'Harbor package written and validated',
+          data: { status: 'packaged' },
+        },
+      })
+      offset += 350
+    }
+
+    if (runHarbor) {
+      for (const id of selectedIds) {
+        schedule.push({
+          delayMs: offset,
+          event: {
+            stage: 'harbor_nop',
+            task_id: id,
+            level: 'info',
+            message: 'reward 0.0 (accepted)',
+            data: { reward: 0, accepted: true, status: 'ok' },
+          },
+        })
+        offset += 450
+      }
+
+      for (const id of selectedIds) {
+        schedule.push({
+          delayMs: offset,
+          event: {
+            stage: 'harbor_oracle',
+            task_id: id,
+            level: 'info',
+            message: 'Harbor gate passed (nop 0.0, oracle 1.0)',
+            data: { reward: 1, accepted: true, status: 'harbor_passed' },
+          },
+        })
+        offset += 450
+      }
+    }
+
+    schedule.push({
+      delayMs: offset + 400,
+      event: {
+        stage: 'run',
+        task_id: null,
+        level: 'info',
+        message: 'completed',
+        data: { tasks_accepted: selectedIds.length, tasks_total: selectedIds.length },
+      },
+    })
+
+    const timers: number[] = []
+    schedule.forEach((step, idx) => {
+      const id = window.setTimeout(() => {
+        if (step.event.stage === 'run' && step.event.message === 'completed' && activeMockRun) {
+          activeMockRun = {
+            ...activeMockRun,
+            status: 'completed',
+            tasks_generated: selectedIds.length,
+            tasks_accepted: selectedIds.length,
+            completed_at: new Date().toISOString(),
+          }
+        }
+        onEvent({
+          seq: idx + 1,
+          run_id: runId,
+          timestamp: new Date().toISOString(),
+          ...step.event,
+        })
+      }, step.delayMs)
+      timers.push(id)
     })
 
     return {
-      close: () => undefined,
+      close: () => {
+        timers.forEach((id) => window.clearTimeout(id))
+      },
     } as EventSource
   }
 
   const eventSource = new EventSource(
-    `${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/events`
+    `${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/events`,
   )
 
   eventSource.onmessage = (message: MessageEvent) => {

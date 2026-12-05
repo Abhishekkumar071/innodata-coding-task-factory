@@ -852,3 +852,48 @@ def test_method_excerpt_includes_init_even_past_class_header_cap():
     text = synthesizer.file_context("src/click/big.py", big, ["click.big.Cmd.run"])
     assert "def __init__(self, flag=False):" in text
     assert "def run(self):" in text
+
+
+def test_ambiguous_search_includes_match_line_hints(snapshot):
+    edit = SourceEdit(path=TESTING, search="        self.", replace="x")
+    _, problems = apply_edits([edit], snapshot, {TESTING: ORIGINAL})
+    assert "matches 2 locations" in problems[0]
+    assert "Match around line " in problems[0]
+
+
+def test_base_passing_test_can_be_removed_without_weakening_error(
+    blueprint, snapshot, baseline, monkeypatch
+):
+    extra_tests = TESTS + "\n\ndef test_unchanged_compat():\n    assert CliRunner() is not None\n"
+    f2p_ids = [
+        f"{TEST_FILE}::test_elapsed_is_float",
+        f"{TEST_FILE}::test_elapsed_is_not_negative",
+        f"{TEST_FILE}::test_default_is_zero",
+        f"{TEST_FILE}::test_negative_value_is_rejected",
+        f"{TEST_FILE}::test_unchanged_compat",
+    ]
+    sandbox = FakeSandbox()
+
+    def base_pass_then_pass(task_id, attempt, candidate, base, *, full_suite):
+        res = sandbox(task_id, attempt, candidate, base, full_suite=full_suite)
+        if attempt == 1:
+            return res.model_copy(update={
+                "fail_to_pass": f2p_ids,
+                "base_feature_failed": False,
+                "oracle_passed": True,
+                "oracle_summary": _summary(reward=1.0, f2p_passed=5, f2p_total=5),
+                "base_summary": _summary(
+                    reward=0.2,
+                    f2p_passed=1,
+                    f2p_total=5,
+                    f2p_not_passed=f2p_ids[:4],
+                ),
+            })
+        return res
+
+    monkeypatch.setattr(synthesizer, "run_stage1", base_pass_then_pass)
+    task, llm, _ = synth(blueprint, snapshot, baseline, reply(tests=extra_tests), reply())
+    retry_user = calls(llm, "synthesize")[1]["user"]
+    assert "PASS on the original code" in retry_user and "test_unchanged_compat" in retry_user
+    assert "weakened tests" not in retry_user
+    assert task.repair_attempts == 1
