@@ -1,9 +1,8 @@
-
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
 @import "tailwindcss";
 
 :root {
-  font-family: 'Inter', system-ui, Arial, sans-serif;
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -32,6 +31,12 @@
   --running-soft: #E8EEFC;
   --neutral: #6B7280;
   --neutral-soft: #F1F2F4;
+
+  --axis-parameter: #2563EB;
+  --axis-routing: #7C3AED;
+  --axis-termui: #DB2777;
+  --axis-context: #D97706;
+  --axis-testing: #059669;
 }
 
 @theme {
@@ -45,6 +50,17 @@
   --color-brand-hover: var(--brand-hover);
   --color-brand-soft: var(--brand-soft);
   --color-accent: var(--accent);
+
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-error: var(--error);
+  --color-error-soft: var(--error-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-running: var(--running);
+  --color-running-soft: var(--running-soft);
+  --color-neutral: var(--neutral);
+  --color-neutral-soft: var(--neutral-soft);
 
   --font-sans: 'Inter', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', monospace;
@@ -67,6 +83,7 @@ body {
   background: var(--bg);
   color: var(--text);
   font-size: 15px;
+  line-height: 1.5;
 }
 
 button,
@@ -92,6 +109,182 @@ button:disabled {
 :focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
+}
+
+/* Tactile 3D surfaces and interactive perspective */
+.surface-3d {
+  background: linear-gradient(180deg, #ffffff 0%, #fcfbf8 100%);
+  border: 1px solid var(--border);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 8px 24px -12px rgba(15, 118, 110, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.surface-3d-interactive {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease;
+}
+
+.surface-3d-interactive:hover {
+  transform: translateY(-2px);
+  box-shadow:
+    0 4px 10px rgba(15, 23, 42, 0.05),
+    0 16px 32px -16px rgba(15, 118, 110, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+.stage-well {
+  background:
+    radial-gradient(circle at 50% 35%, rgba(15, 118, 110, 0.07), transparent 64%),
+    linear-gradient(180deg, #faf9f6 0%, #f3f1eb 100%);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.05),
+    0 10px 30px -18px rgba(15, 118, 110, 0.2);
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes orbitPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(29, 78, 216, 0.32);
+  }
+  50% {
+    box-shadow: 0 0 0 10px rgba(29, 78, 216, 0);
+  }
+}
+
+.animate-spin-slow {
+  animation: spinSlow 24s linear infinite;
+}
+
+.animate-orbit-pulse {
+  animation: orbitPulse 2s ease-in-out infinite;
+}
+
+/* Light-theme readable Markdown for instruction_md */
+.markdown-body {
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.7;
+}
+
+.markdown-body > *:first-child {
+  margin-top: 0;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.3;
+  margin-top: 1.4em;
+  margin-bottom: 0.55em;
+}
+
+.markdown-body h1 {
+  font-size: 1.35rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.4rem;
+}
+
+.markdown-body h2 {
+  font-size: 1.125rem;
+}
+
+.markdown-body h3 {
+  font-size: 1rem;
+}
+
+.markdown-body p {
+  margin-top: 0.65em;
+  margin-bottom: 0.65em;
+}
+
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0.65em 0;
+  padding-left: 1.4rem;
+}
+
+.markdown-body ul {
+  list-style-type: disc;
+}
+
+.markdown-body ol {
+  list-style-type: decimal;
+}
+
+.markdown-body li + li {
+  margin-top: 0.3em;
+}
+
+.markdown-body code {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.87em;
+  background: var(--surface-muted);
+  color: #0f534d;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  padding: 0.12rem 0.35rem;
+}
+
+.markdown-body pre {
+  margin: 0.9em 0;
+  padding: 0.95rem 1.1rem;
+  border-radius: 0.75rem;
+  background: #1b222c;
+  color: #f3f4f6;
+  overflow-x: auto;
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+
+.markdown-body pre code {
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 0;
+}
+
+.markdown-body blockquote {
+  margin: 0.85em 0;
+  padding: 0.4rem 0.9rem;
+  border-left: 3px solid var(--brand);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.9em 0;
+  font-size: 0.875rem;
+}
+
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid var(--border);
+  padding: 0.5rem 0.7rem;
+  text-align: left;
+}
+
+.markdown-body th {
+  background: var(--surface-muted);
+  font-weight: 600;
 }
 
 @media (prefers-reduced-motion: reduce) {
