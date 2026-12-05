@@ -686,6 +686,7 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
   }
 
   const data = loadedTask.data
+  const hasPackage = Boolean(data.package_path)
   const displayedValidations = validationResult ?? data.validations
   const mutantIds = [
     ...new Set(
@@ -769,7 +770,8 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
             <button
               type="button"
               onClick={handleExportTask}
-              disabled={isExporting}
+              disabled={isExporting || !hasPackage}
+              title={!hasPackage ? 'Package not available for unpackaged tasks' : undefined}
               className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {isExporting ? 'Exporting...' : 'Download ZIP'}
@@ -778,7 +780,8 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
             <button
               type="button"
               onClick={handleRerunValidation}
-              disabled={isValidating || isMutating}
+              disabled={isValidating || isMutating || !hasPackage}
+              title={!hasPackage ? 'Package not available for unpackaged tasks' : undefined}
               className="rounded-lg bg-[var(--brand)] px-3 py-2 text-sm font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {isValidating ? 'Running...' : 'Re-run Harbor'}
@@ -786,7 +789,8 @@ function TaskInspectorContent({ task }: { task: TaskSummary }) {
             <button
               type="button"
               onClick={handleRunMutations}
-              disabled={isMutating || isValidating}
+              disabled={isMutating || isValidating || !hasPackage}
+              title={!hasPackage ? 'Package not available for unpackaged tasks' : undefined}
               className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {isMutating ? 'Running Mutations...' : 'Run Mutations'}

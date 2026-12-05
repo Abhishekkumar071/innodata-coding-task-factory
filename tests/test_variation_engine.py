@@ -621,3 +621,27 @@ def test_ideate_prompt_describes_the_compact_index_format(snapshot):
     _, _, llm = run(snapshot, [seven()])
     user = llm.calls[0]["user"]
     assert "Each `[file -> module]` header" in user and "[src/click/core.py -> click.core]" in user
+
+
+def test_second_round_avoid_list_includes_slug_symbols_and_reason(snapshot):
+    first = [proposal(a) for a in ALL_AXES[:4]]
+    first.append(proposal("testing-completion", summary="Fix crash in CliRunner."))
+    second = [proposal("testing-completion", slug="runner-elapsed", title="Elapsed time")]
+    _, _, llm = run(snapshot, [first, second], count=3)
+    round2 = llm.calls[1]["user"]
+    assert "slug: intrange-multiple-of" in round2
+    assert "used target_symbols: click.types.IntRange.convert" in round2
+    assert "reason: bug-fix framing is out of scope" in round2
+
+
+def test_schema_guard_suggests_unique_method_when_class_swapped(snapshot):
+    items = [proposal(a) for a in ALL_AXES]
+    items[3]["target_symbols"] = ["click.core.Command.lookup_default"]
+    _, rejected, _ = run(snapshot, [items], count=3)
+    rej = rejection(rejected, BASE["context-envvar"]["slug"])
+    assert rej.guard == "schema"
+    assert "did you mean: click.core.Context.lookup_default?" in rej.reason
+
+    idx = NameIndex.build(snapshot)
+    # Choice and IntRange both define convert, so no unique guess is suggested.
+    assert idx.suggest("click.types.Option.convert") is None

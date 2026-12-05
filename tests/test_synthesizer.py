@@ -802,3 +802,53 @@ def test_events_are_single_line_for_the_ui(blueprint, snapshot, baseline, sandbo
     assert events and all("\n" not in m and len(m) <= synthesizer.MAX_EVENT_MESSAGE_CHARS
                           for _, m in events)
     assert any("revising instruction only" in m and "LeakageDetected" in m for _, m in events)
+
+
+def test_missing_imports_in_tests_are_caught_on_host(blueprint, snapshot, baseline, sandbox):
+    no_click = "\n".join(TESTS.splitlines()[3:])  # drops import click/pytest/CliRunner
+    task, llm, _ = synth(blueprint, snapshot, baseline, reply(tests=no_click), reply())
+    retry_user = calls(llm, "synthesize")[1]["user"]
+    assert "undefined name(s)" in retry_user and "click" in retry_user
+    assert "NEVER from <previous_attempt>" in retry_user
+    assert len(sandbox.calls) == 2 and task.repair_attempts == 1  # host guard avoided sandbox
+
+
+def test_undefined_names_allows_fixtures_local_imports_and_comprehensions():
+    import ast
+
+    code = '''\
+def test_fixture_and_comp(runner, tmp_path):
+    from click.testing import Result
+    vals = [x + 1 for x in range(3) if x > 0]
+    assert Result(runner, 0) and vals and tmp_path
+'''
+    assert synthesizer._undefined_names(ast.parse(code)) == []
+
+
+def test_syntax_error_and_missing_search_include_code_context(blueprint, snapshot, baseline,
+                                                             sandbox):
+    bad_syntax = reply(edits=whole_file(ORIGINAL + "\ndef broken(:\n"))
+    _, llm, _ = synth(blueprint, snapshot, baseline, bad_syntax, reply())
+    assert "Lines around error:" in calls(llm, "synthesize")[1]["user"]
+
+    _, problems = apply_edits(
+        [SourceEdit(path=TESTING, search="    def invoke(self, cli, args=None, env=None):",
+                    replace="x")],
+        snapshot,
+        {TESTING: ORIGINAL},
+    )
+    assert "closest line in the file:" in problems[0] and "Base context:" in problems[0]
+
+
+def test_method_excerpt_includes_init_even_past_class_header_cap():
+    doc = "\n".join(f"    line {i}" for i in range(55))
+    filler = "".join(f"def helper_{i}():\n    return {i}\n\n\n" for i in range(520))
+    big = (
+        f'{filler}'
+        f'class Cmd:\n    """Long doc.\n{doc}\n    """\n\n'
+        '    def __init__(self, flag=False):\n        self.flag = flag\n\n'
+        '    def run(self):\n        return self.flag\n'
+    )
+    text = synthesizer.file_context("src/click/big.py", big, ["click.big.Cmd.run"])
+    assert "def __init__(self, flag=False):" in text
+    assert "def run(self):" in text

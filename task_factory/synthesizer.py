@@ -29,6 +29,7 @@ never from the LLM. When generations are exhausted, :class:`PrecheckFailed` is r
 from __future__ import annotations
 
 import ast
+import builtins
 import difflib
 import json
 import logging
@@ -79,6 +80,7 @@ EXCERPT_MIN_LINES = 500  # larger files are sent as exact excerpts around the ta
 EXCERPT_CONTEXT = 3
 HEADER_MAX_LINES = 60
 CLASS_HEADER_MAX_LINES = 40
+INIT_MAX_LINES = 80
 MAX_OUTLINE_ENTRIES = 150
 _MIN_LITERAL_LEN = 3
 _DATA_TAGS = ("repository_data", "previous_attempt")
@@ -446,10 +448,16 @@ def _closest_hint(content: str, search: str) -> str:
     first = next((line.strip() for line in search.split("\n") if line.strip()), "")
     if not first:
         return ""
-    candidates = [line.strip() for line in content.split("\n") if line.strip()]
-    close = difflib.get_close_matches(first, candidates, n=1, cutoff=0.6)
+    lines = content.split("\n")
+    indexed = [(i, line.strip()) for i, line in enumerate(lines) if line.strip()]
+    close = difflib.get_close_matches(first, [s for _, s in indexed], n=1, cutoff=0.6)
     hint = f"First search line {first[:100]!r}"
-    return f"{hint}; closest line in the file: {close[0][:100]!r}." if close else f"{hint}."
+    if not close:
+        return f"{hint}."
+    match_idx = next(i for i, s in indexed if s == close[0])
+    lo, hi = max(0, match_idx - 2), min(len(lines), match_idx + 3)
+    window = "\n".join(lines[lo:hi])
+    return f"{hint}; closest line in the file: {close[0][:100]!r}. Base context:\n{window}"
 
 
 def truncation_problems(path: str, original: str, new: str,
@@ -512,7 +520,15 @@ def _syntax_problem(code: str, label: str) -> list[str]:
     try:
         ast.parse(code, filename=label)  # parsing only; never executed on the host
     except SyntaxError as exc:
-        return [f"{label}: SyntaxError: {exc.msg} (line {exc.lineno})"]
+        msg = f"{label}: SyntaxError: {exc.msg} (line {exc.lineno})"
+        if exc.lineno:
+            lines = code.splitlines()
+            lo = max(0, exc.lineno - 5)
+            hi = min(len(lines), exc.lineno + 3)
+            snippet = "\n".join(f"  {n + 1:>4} | {lines[n]}" for n in range(lo, hi))
+            if snippet:
+                msg += f"\nLines around error:\n{snippet}"
+        return [msg]
     except ValueError as exc:
         return [f"{label}: cannot be parsed: {exc}"]
     return []
@@ -545,6 +561,102 @@ def measure_strength(test_code: str) -> FeatureTestStrength:
     return FeatureTestStrength(tests, asserts)
 
 
+_BUILTINS = frozenset(dir(builtins)) | {"__name__", "__file__", "__doc__", "__package__",
+                                          "__spec__"}
+
+
+def _target_names(target: ast.AST) -> set[str]:
+    return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+
+
+def _param_names(args: ast.arguments) -> set[str]:
+    names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    if args.vararg:
+        names.add(args.vararg.arg)
+    if args.kwarg:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _scope_bindings(stmts: Sequence[ast.stmt]) -> set[str]:
+    """Names bound directly in ``stmts`` without crossing into nested def/class bodies."""
+    bound: set[str] = set()
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update(a.asname or a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound.update(node.names)
+        elif isinstance(node, ast.NamedExpr):
+            bound.add(node.target.id)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound.add(node.id)
+        stack.extend(ast.iter_child_nodes(node))
+    return bound
+
+
+def _undefined_names(tree: ast.Module) -> list[str]:
+    """Free variable loads guaranteed to raise NameError (e.g. missing ``import click``)."""
+    if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+           for n in ast.walk(tree)):
+        return []
+    module_scope = _BUILTINS | _scope_bindings(tree.body)
+    missing: list[str] = []
+
+    def visit(node: ast.AST, scope: set[str], fn_outer: set[str]) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in scope and node.id not in missing:
+                missing.append(node.id)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                visit(dec, scope, fn_outer)
+            for d in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                visit(d, scope, fn_outer)
+            inner = fn_outer | _param_names(node.args) | _scope_bindings(node.body)
+            for stmt in node.body:
+                visit(stmt, inner, inner)
+            return
+        if isinstance(node, ast.ClassDef):
+            for item in (*node.decorator_list, *node.bases, *node.keywords):
+                visit(item, scope, fn_outer)
+            cls_scope = scope | _scope_bindings(node.body)
+            for stmt in node.body:
+                visit(stmt, cls_scope, fn_outer)
+            return
+        if isinstance(node, ast.Lambda):
+            for d in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                visit(d, scope, fn_outer)
+            inner = fn_outer | _param_names(node.args)
+            visit(node.body, inner, inner)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            comp = set(scope)
+            for gen in node.generators:
+                visit(gen.iter, comp, fn_outer)
+                comp.update(_target_names(gen.target))
+                for cond in gen.ifs:
+                    visit(cond, comp, fn_outer)
+            elts = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
+            for elt in elts:
+                visit(elt, comp, fn_outer)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope, fn_outer)
+
+    for stmt in tree.body:
+        visit(stmt, module_scope, module_scope)
+    return missing
+
+
 def _test_problems(test_code: str, importable: set[str],
                    floor: FeatureTestStrength | None) -> list[str]:
     problems: list[str] = []
@@ -561,6 +673,12 @@ def _test_problems(test_code: str, importable: set[str],
             if new:
                 problems.append(f"module-level import of new name(s) {new}; import new symbols "
                                 "inside each test function")
+    missing = _undefined_names(tree)
+    if missing:
+        problems.append(
+            f"undefined name(s) {missing} in feature tests (would raise NameError); add "
+            "top-level 'import click' / 'import pytest' or import symbols inside each test"
+        )
     for label, rx in _TEST_DENY:
         if rx.search(test_code):
             problems.append(f"feature tests must not use {label!r}")
@@ -980,11 +1098,15 @@ def _target_ranges(spans: dict[str, tuple[int, int]],
         start, end = spans[qual]
         ranges.append((start, end))
         parent = qual.rsplit(".", 1)[0]
-        if parent in spans:  # a method: show its class signature/docstring/attributes
+        if parent in spans:  # a method: show its class signature/docstring/attributes + __init__
             cls_start, cls_end = spans[parent]
             children = [s for q, (s, _) in spans.items() if q.startswith(parent + ".")]
             header_end = min(children, default=cls_end) - 1
             ranges.append((cls_start, min(header_end, cls_start + CLASS_HEADER_MAX_LINES)))
+            init_qual = f"{parent}.__init__"
+            if init_qual in spans and init_qual != qual:
+                init_start, init_end = spans[init_qual]
+                ranges.append((init_start, min(init_end, init_start + INIT_MAX_LINES)))
     return ranges
 
 
@@ -1021,6 +1143,8 @@ def _feedback_block(previous: tuple[SynthesisResponse, dict[str, str]] | None,
                                                tofile=f"previous/{path}", lineterm="")
         diff = "\n".join(diff_lines)[:MAX_PREVIOUS_DIFF_CHARS] or "(no change was applied)"
         parts.append(
+            "IMPORTANT: Copy every 'search' snippet verbatim ONLY from <repository_data> "
+            "(ORIGINAL base files), NEVER from <previous_attempt>.\n"
             "<previous_attempt>\n"
             f"instruction_md:\n{_neutralize(response.instruction_md)}\n\n"
             "source change made by your previous edits (for reference; return search/replace "
