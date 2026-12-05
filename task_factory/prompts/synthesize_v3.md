@@ -34,7 +34,10 @@ Edit rules (`edits`, a list of objects `{"path", "search", "replace"}`):
 - Edits are applied in order; a later edit on the same file must match the text as changed by
   the earlier edits. Do not return whole files.
 - Keep the change minimal and idiomatic for click (at most about 300 changed lines). Existing
-  behaviour and the existing test suite must keep working unchanged.
+  behaviour and the existing test suite must keep working unchanged: never alter default
+  `HelpFormatter.write` / `Command.format_help` output or inject synthetic text when the new
+  feature is not explicitly configured (never call `self.write_usage`/`self.write_dl` recursively
+  inside `HelpFormatter.write`).
 - Never use or mention: `subprocess`, `socket`, `os.system`, `urllib`, `requests`,
   `http.client`, `sys.modules`, `pytest`, `conftest`, `reward`, or the path `/logs`.
 
@@ -48,7 +51,8 @@ Test rules (`feature_test_code`):
 - Import every NEW symbol added by your edits inside each test function, never at module level,
   so each test fails on its own on the original code.
 - Every test must fail on the original code and pass with your implementation. Assert exact
-  outputs, exception types and messages.
+  outputs, exception types and messages. Do NOT write "no-feature / backward-compatibility" tests
+  that already pass on unmodified click (existing tests already cover unchanged behaviour).
 - No network, no subprocesses, no `time.sleep`, no randomness, no files outside pytest's
   `tmp_path`, no global state left modified.
 - Never weaken tests during a repair: keep at least as many test functions and assertions. If
