@@ -780,3 +780,37 @@ def test_mutate_resilience_validate_existing_error_and_corrupt_state(
         pipeline.validate_existing(sample_task_dir.parent, run_id="run_20261129_100036")
     meta = json.loads((pipeline.run_dir_for("run_20261129_100036") / "run.json").read_text())
     assert meta["status"] == "failed" and "mutant runner exploded" in meta["error"]
+
+
+def test_reuses_cached_baseline_and_tracks_precheck_repair_attempts(
+    stubs: Stubs, tmp_path: Path
+) -> None:
+    res1 = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"]),
+        run_id="run_20261129_100037",
+        tasks_dir=tmp_path / "cached_t1",
+    )
+    assert len(stubs.calls["baseline"]) == 1
+    assert res1.tasks[0].status == TaskStatus.HARBOR_PASSED
+
+    stubs.calls["baseline"].clear()
+
+    def failing_synth(blueprint, snapshot, baseline, llm, emit):  # type: ignore[no-untyped-def]
+        emit("info", "generation 1/4")
+        emit("warn", "Stage 1 failed on attempt 1; repairing")
+        emit("info", "generation 2/4")
+        emit("warn", "Stage 1 failed on attempt 2; repairing")
+        emit("info", "generation 3/4")
+        raise PrecheckFailed("repairs exhausted")
+
+    stubs.modules_map["synthesizer"].synthesize_task = failing_synth  # type: ignore[attr-defined]
+    res2 = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"]),
+        run_id="run_20261129_100038",
+        tasks_dir=tmp_path / "cached_t2",
+    )
+    assert stubs.calls["baseline"] == []
+    assert any("baseline reused for pinned commit" in e.message
+               for e in _events("run_20261129_100038"))
+    assert res2.tasks[0].status == TaskStatus.PRECHECK_FAILED
+    assert res2.tasks[0].repair_attempts == 2
