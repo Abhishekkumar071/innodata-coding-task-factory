@@ -62,8 +62,8 @@ Field requirements for each proposal:
 - `slug`: 2-6 words describing the feature, e.g. `envvar-prefix-map`. Only lowercase letters
   `a-z`, digits `0-9` and single hyphens between words (regex `^[a-z0-9]+(-[a-z0-9]+)*$`); no
   underscores, spaces, dots or leading/trailing hyphens; at most 55 characters. Unique across
-  proposals. (The factory turns it into the task id `click-NN-<slug>`, which must stay within
-  64 characters.)
+  proposals — NEVER reuse any slug from `<already_proposed>`. (The factory turns it into the
+  task id `click-NN-<slug>`, which must stay within 64 characters.)
 - `axis`: one slug from the plan above.
 - `title`: one line, imperative ("Add ...", "Support ...", "Allow ...").
 - `summary`: 2-4 sentences: what is new, why a click user wants it, how it behaves.
@@ -71,7 +71,9 @@ Field requirements for each proposal:
   primary file first.
 - `target_symbols`: fully qualified existing symbols the solution changes, e.g.
   `click.core.Option.__init__` (1-6 entries): the module from the index header followed by
-  the name listed under it. They must exist in the symbol index below.
+  the name listed under it. Always verify exact class ownership in `<repository_data>`
+  (`Context.make_formatter` is on `Context`; `Command.make_context` is on `Command`). When two
+  proposals share one axis, pick completely disjoint `target_symbols` (`0` overlap).
 - `new_public_names`: every NEW public name the feature introduces (parameter names, flag
   names, attribute names, function or class names). Empty only if the feature changes
   behaviour without adding any name.

@@ -156,6 +156,14 @@ class NameIndex:
         matches = sorted(q for q in self.qualnames if q.endswith("." + tail))
         return matches[0] if len(matches) == 1 else None
 
+    def suggest(self, symbol: str) -> str | None:
+        """Unique leaf-method fallback when a class prefix was swapped (e.g. make_formatter)."""
+        leaf = symbol.strip().strip("`").removesuffix("()").rsplit(".", 1)[-1]
+        if not leaf or leaf in ("__init__",):
+            return None
+        matches = sorted(q for q in self.qualnames if q.endswith("." + leaf))
+        return matches[0] if len(matches) == 1 else None
+
     def collisions(self, names: Iterable[str]) -> list[str]:
         hits = []
         for raw in names:
@@ -225,7 +233,8 @@ class _Accepted:
 
 
 def _schema_problem(p: BlueprintProposal, axes: Sequence[str], snapshot: RepoSnapshot,
-                    resolved: list[str | None], seen_slugs: set[str]) -> str | None:
+                    resolved: list[str | None], seen_slugs: set[str],
+                    index: NameIndex | None = None) -> str | None:
     if p.slug in seen_slugs:
         return f"duplicate slug {p.slug!r}"
     if p.axis not in axes:
@@ -241,7 +250,9 @@ def _schema_problem(p: BlueprintProposal, axes: Sequence[str], snapshot: RepoSna
         return "no target_symbols"
     unresolved = [s for s, r in zip(p.target_symbols, resolved, strict=True) if r is None]
     if unresolved:
-        return f"target_symbols not found in the symbol index: {unresolved}"
+        hints = [h for s in unresolved if index and (h := index.suggest(s))]
+        hint_text = f" (did you mean: {', '.join(hints)}?)" if hints else ""
+        return f"target_symbols not found in the symbol index: {unresolved}{hint_text}"
     if not MIN_CRITERIA <= len(p.acceptance_criteria) <= MAX_CRITERIA:
         return (f"expected {MIN_CRITERIA}-{MAX_CRITERIA} acceptance_criteria, got "
                 f"{len(p.acceptance_criteria)}")
@@ -401,8 +412,16 @@ def _render_upstream(upstream: list[str]) -> str:
 
 
 def _render_avoid(accepted: list[_Accepted], rejected: list[RejectedBlueprint]) -> str:
-    lines = [f"- [accepted] {a.blueprint.title}" for a in accepted]
-    lines += [f"- [rejected by {r.guard} guard] {r.blueprint.title}" for r in rejected]
+    lines: list[str] = []
+    for a in accepted:
+        bp = a.blueprint
+        slug = bp.task_id.split("-", 2)[2] if bp.task_id.count("-") >= 2 else bp.task_id
+        syms = ", ".join(bp.target_symbols)
+        lines.append(f"- [accepted] {bp.title} (slug: {slug}; axis: {bp.axis}; "
+                     f"used target_symbols: {syms})")
+    for r in rejected:
+        why = " ".join(r.reason.split())[:180]
+        lines.append(f"- [rejected by {r.guard} guard] {r.blueprint.title} (reason: {why})")
     return _neutralize("\n".join(lines)) or "(none)"
 
 
@@ -504,7 +523,7 @@ def _evaluate(p: BlueprintProposal, number: int, axes: list[str], snapshot: Repo
         logger.info("blueprint %s rejected by %s guard: %s", task_id, guard, reason)
         rejected.append(RejectedBlueprint(blueprint=blueprint, guard=guard, reason=reason))
 
-    problem = _schema_problem(p, axes, snapshot, resolved, seen_slugs)
+    problem = _schema_problem(p, axes, snapshot, resolved, seen_slugs, index=index)
     seen_slugs.add(p.slug)
     if problem:
         return reject("schema", problem)
