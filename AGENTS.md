@@ -17,7 +17,7 @@ This file is the authoritative engineering rulebook for all AI coding agents (in
   5. Strict **Harbor `0.25.x`** package structure (`task.toml`, `instruction.md`, `environment/Dockerfile`, `solution/solve.sh`, `tests/test.sh`, `tests/fail_to_pass.json`, `tests/pass_to_pass.json`) with `nop` reward `0.0` and `oracle` reward `1.0`.
   6. No external network calls or real credentials inside generated tasks or tests; declare all models/tools used in `docs/TECHNICAL_EXPLANATION.md`.
 - **Approved Tech Stack & Architecture:**
-  - **Core Engine (`task_factory/`):** Python 3.11+, `pydantic>=2`, `GitPython`, Python `ast`, `pytest`, `harbor==0.25.*`, Docker, unified LLM client (`google-genai` / `openai` / `litellm`). Must run standalone as a CLI (`python -m task_factory`).
+  - **Core Engine (`task_factory/`):** Python 3.11+, `pydantic>=2`, `GitPython`, Python `ast`, `pytest`, `harbor==0.25.*`, Docker, one LLM client (`task_factory/llm_client.py`): OpenAI and Groq over plain `httpx` REST + Gemini via the `google-genai` SDK (the only LLM SDK). Must run standalone as a CLI (`python -m task_factory`).
   - **Control Room Backend (`backend/`):** FastAPI, Uvicorn, SQLAlchemy + SQLite, SSE streaming. Wraps `task_factory/` without duplicating pipeline logic.
   - **Control Room UI (`frontend/`):** React 18, Vite, TypeScript, Tailwind CSS. Communicates strictly via `backend/` REST + SSE APIs (no login/auth UI).
   - **Two-Stage Validation:** Stage 1 Git worktree mounted into a `--network none` **Docker sandbox built from the same Harbor Dockerfile and running the same `tests/test.sh`** (LLM self-repair loop) $\rightarrow$ Stage 2 authoritative Docker `harbor run` (`nop` / `oracle`) + P1 mutation testing. See `docs/architecture.md` ADR-01.

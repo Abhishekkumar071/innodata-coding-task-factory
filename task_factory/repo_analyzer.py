@@ -161,6 +161,40 @@ def extract_symbols(source: str, rel_path: str) -> list[SymbolInfo]:
     return out
 
 
+def symbol_spans(source: str, rel_path: str) -> dict[str, tuple[int, int]]:
+    """``qualname -> (first_line, last_line)`` (1-based, inclusive, decorators included).
+
+    Parse-only companion of :func:`extract_symbols` used to send exact excerpts of large files
+    instead of whole files. Same traversal rules (``if``/``try`` blocks, nested classes; first
+    definition of a name wins); unparsable source yields ``{}``.
+    """
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError:
+        return {}
+    spans: dict[str, tuple[int, int]] = {}
+
+    def visit(body: Iterable[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}.{node.name}"
+                start = min([d.lineno for d in node.decorator_list] + [node.lineno])
+                spans.setdefault(qual, (start, node.end_lineno or node.lineno))
+                if isinstance(node, ast.ClassDef):
+                    visit(node.body, qual)
+            elif isinstance(node, ast.If):
+                visit(node.body, prefix)
+                visit(node.orelse, prefix)
+            elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
+                for block in (node.body, node.orelse, node.finalbody):  # type: ignore[attr-defined]
+                    visit(block, prefix)
+                for handler in node.handlers:  # type: ignore[attr-defined]
+                    visit(handler.body, prefix)
+
+    visit(tree.body, module_qualname(rel_path))
+    return spans
+
+
 def module_qualname(rel_path: str) -> str:
     """``src/click/core.py`` -> ``click.core``; ``src/click/__init__.py`` -> ``click``."""
     parts = list(PurePosixPath(rel_path).with_suffix("").parts)

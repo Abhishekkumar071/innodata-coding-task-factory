@@ -12,6 +12,9 @@ dependencies = [
     "pydantic>=2.6",
     "GitPython>=3.1",
     "fastapi>=0.110",
+    # FastAPI 0.165.x passes 3 positional args to opentelemetry._logs.get_logger(),
+    # which broke when opentelemetry-api 1.46.0 (2026-12-04) made those keyword-only.
+    "opentelemetry-api>=1.44.0,<1.46.0",
     "uvicorn[standard]>=0.29",
     "sqlalchemy>=2.0",
     # Decision D1 (final): Groq primary via plain httpx REST (no Groq SDK) +

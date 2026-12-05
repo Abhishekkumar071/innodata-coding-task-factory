@@ -96,10 +96,14 @@ class RunService:
             logger.exception("indexing run %s failed", run_id)
 
     def _on_event(self, event: RunEvent) -> None:
-        if event.task_id and "status" in event.data:
+        # Status transitions carry data.status; pipeline._mutate saves mutant results to
+        # state.json and emits stage="mutate" without a status, so sync those too.
+        if event.task_id and ("status" in event.data or event.stage == "mutate"):
             try:
                 record = pipeline.load_state(pipeline.run_dir_for(event.run_id), event.task_id)
-            except FactoryError:
+            except (FactoryError, OSError, ValueError) as exc:
+                logger.warning("ignoring unreadable state for %s/%s: %s",
+                               event.run_id, event.task_id, exc)
                 record = None
             if record is not None:
                 database.upsert_task(self.engine, record)

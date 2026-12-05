@@ -60,6 +60,7 @@ class Stubs:
         self.calls: dict[str, list] = {k: [] for k in
                                        ("analyze", "propose", "synth", "harbor", "evidence",
                                         "mutate", "baseline")}
+        self.evidence_blueprints: list[FeatureBlueprint] | None = None
         self.fail_synth: set[str] = set()
         self.bad_stage1: set[str] = set()
         self.harbor_reject: set[str] = set()
@@ -129,8 +130,9 @@ class Stubs:
                               accepted=True, status="ok"),
         ]
 
-    def evidence(self, result):  # type: ignore[no-untyped-def]
+    def evidence(self, result, *, blueprints=None):  # type: ignore[no-untyped-def]
         self.calls["evidence"].append(result.run_id)
+        self.evidence_blueprints = list(blueprints) if blueprints is not None else None
         return Path("artifacts/validation_evidence/summary.json")
 
     def mutate(self, task_dir, run_id, max_mutants=3):  # type: ignore[no-untyped-def]
@@ -543,3 +545,238 @@ def test_validate_existing_requires_no_api_key(stubs: Stubs, sample_task_dir: Pa
     )
     outcomes = pipeline.validate_existing(sample_task_dir.parent, run_id="run_20261202_010001")
     assert len(outcomes) == 2 and all(o.accepted for o in outcomes)
+
+
+def test_evidence_summary_receives_blueprints_and_writes_diversity(
+    stubs: Stubs, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from task_factory import harbor_runner
+
+    distinct_bps = [
+        bp.model_copy(update={"target_symbols": [f"click.mod{i}.sym{i}"]})
+        for i, bp in enumerate(_blueprints()[:5])
+    ]
+    stubs.modules_map["variation_engine"].propose_blueprints = (  # type: ignore[attr-defined]
+        lambda *_a: (distinct_bps, [])
+    )
+
+    result = pipeline.run_pipeline(_cfg(), run_id="run_20261129_100020")
+    assert stubs.evidence_blueprints is not None
+    assert [bp.task_id for bp in stubs.evidence_blueprints] == [
+        f"click-0{i}-{s}" for i, s in zip(range(1, 6), SLUGS, strict=False)
+    ]
+
+    monkeypatch.setattr(harbor_runner, "_probe", lambda _cmd: "stubbed")
+    harbor_runner.write_evidence_summary(result, blueprints=stubs.evidence_blueprints)
+    diversity_path = Path("artifacts/validation_evidence/diversity.json")
+    assert diversity_path.is_file()
+    report = json.loads(diversity_path.read_text(encoding="utf-8"))
+    assert report["ok"] is True
+    assert set(report["axis_counts"]) == set(ALL_AXES)
+
+    # Legacy 1-argument write_evidence_summary implementations remain compatible.
+    stubs.modules_map["harbor_runner"].write_evidence_summary = (  # type: ignore[attr-defined]
+        lambda res: Path(f"legacy/{res.run_id}.json")
+    )
+    legacy_res = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"]),
+        run_id="run_20261129_100021",
+        tasks_dir=tmp_path / "legacy_tasks",
+    )
+    assert Path(legacy_res.summary_path) == Path("legacy/run_20261129_100021.json")
+
+
+def test_replay_produces_byte_identical_task_packages(
+    stubs: Stubs, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from pydantic import BaseModel
+
+    from task_factory.config import get_settings
+    from task_factory.llm_client import LLMClient
+
+    class _ReplayBlob(BaseModel):
+        tag: str
+
+    cache_dir = tmp_path / "llm_cache"
+    primed = LLMClient(
+        provider="groq",
+        model="llama-3.3-70b-versatile",
+        mode="record",
+        cache_dir=cache_dir,
+        transport_factory=lambda: lambda *_a, **_k: json.dumps({"tag": "deterministic"}),
+    )
+    primed.complete_json(system="sys", user="propose", schema=_ReplayBlob, purpose="ideate")
+    primed.complete_json(system="sys", user="synth", schema=_ReplayBlob, purpose="synthesize")
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    get_settings.cache_clear()
+    stubs.modules_map["llm_client"].get_llm_client = (  # type: ignore[attr-defined]
+        lambda mode=None: LLMClient(
+            provider="groq",
+            model="llama-3.3-70b-versatile",
+            mode="replay" if mode is None else mode,
+            cache_dir=cache_dir,
+        )
+    )
+
+    def replay_propose(snapshot, axes, count, llm):  # type: ignore[no-untyped-def]
+        blob = llm.complete_json(system="sys", user="propose", schema=_ReplayBlob, purpose="ideate")
+        assert blob.tag == "deterministic"
+        return _blueprints()[:1], []
+
+    def replay_synth(blueprint, snapshot, baseline, llm, emit):  # type: ignore[no-untyped-def]
+        blob = llm.complete_json(
+            system="sys", user="synth", schema=_ReplayBlob, purpose="synthesize"
+        )
+        assert blob.tag == "deterministic"
+        return stubs.synthesize(blueprint, snapshot, baseline, llm, emit)
+
+    stubs.modules_map["variation_engine"].propose_blueprints = replay_propose  # type: ignore[attr-defined]
+    stubs.modules_map["synthesizer"].synthesize_task = replay_synth  # type: ignore[attr-defined]
+
+    out_a = tmp_path / "tasks_a"
+    out_b = tmp_path / "tasks_b"
+    res_a = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"], llm_mode="replay", run_harbor=False),
+        run_id="run_20261129_100022",
+        tasks_dir=out_a,
+    )
+    res_b = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"], llm_mode="replay", run_harbor=False),
+        run_id="run_20261129_100023",
+        tasks_dir=out_b,
+    )
+    assert [t.task_id for t in res_a.tasks] == [t.task_id for t in res_b.tasks]
+
+    files_a = sorted(p.relative_to(out_a) for p in out_a.rglob("*") if p.is_file())
+    files_b = sorted(p.relative_to(out_b) for p in out_b.rglob("*") if p.is_file())
+    assert files_a and files_a == files_b
+    for rel in files_a:
+        assert (out_a / rel).read_bytes() == (out_b / rel).read_bytes(), f"diff in {rel}"
+
+
+def test_resume_mismatched_base_commit_raises_config_error(stubs: Stubs) -> None:
+    pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"]), run_id="run_20261129_100030"
+    )
+    with pytest.raises(ConfigError, match="base_commit differs"):
+        pipeline._load_or_init_config(
+            RunConfig(base_commit="b" * 40, resume_run_id="run_20261129_100030"), None
+        )
+
+
+def test_ideate_empty_or_duplicate_and_run_harbor_false(stubs: Stubs) -> None:
+    from task_factory.errors import FactoryError
+
+    stubs.modules_map["variation_engine"].propose_blueprints = (  # type: ignore[attr-defined]
+        lambda *_a: ([], [])
+    )
+    with pytest.raises(FactoryError, match="no guard-accepted blueprints"):
+        pipeline.run_pipeline(
+            _cfg(count=1, axes=["parameter-validation"]), run_id="run_20261129_100032"
+        )
+
+    bps = _blueprints()[:2]
+    dupe = bps[0].model_copy()
+    stubs.modules_map["variation_engine"].propose_blueprints = (  # type: ignore[attr-defined]
+        lambda *_a: ([bps[0], dupe, bps[1]], [])
+    )
+    result = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"], run_harbor=False),
+        run_id="run_20261129_100033",
+    )
+    assert [t.status for t in result.tasks] == [TaskStatus.PACKAGED]
+    assert stubs.calls["harbor"] == []
+    events = _events("run_20261129_100033")
+    assert any("duplicate task_id" in e.message and e.level == "warn" for e in events)
+    assert any(
+        e.message == "evidence summary not written (run_harbor=false)" and e.level == "warn"
+        for e in events
+    )
+
+
+def test_stage1_problem_guards(sample_synthesized_task: SynthesizedTask) -> None:
+    baseline = BaselineResult(
+        base_commit=PINNED_BASE_COMMIT,
+        pass_to_pass=sample_synthesized_task.pass_to_pass,
+        duration_sec=1.0,
+    )
+    passing_attempt = PrecheckResult(
+        task_id=sample_synthesized_task.blueprint.task_id,
+        patch_applies=True,
+        fail_to_pass=sample_synthesized_task.fail_to_pass,
+        full_suite=True,
+        base_feature_failed=True,
+        oracle_passed=True,
+    )
+    valid_task = sample_synthesized_task.model_copy(update={"attempts": [passing_attempt]})
+    assert pipeline._stage1_problem(valid_task, baseline) is None
+
+    assert "no Stage 1 attempts" in (
+        pipeline._stage1_problem(sample_synthesized_task, baseline) or ""
+    )
+
+    failed_oracle = valid_task.model_copy(
+        update={"attempts": [passing_attempt.model_copy(update={"oracle_passed": False})]}
+    )
+    assert "did not pass" in (pipeline._stage1_problem(failed_oracle, baseline) or "")
+
+    not_full = valid_task.model_copy(
+        update={"attempts": [passing_attempt.model_copy(update={"full_suite": False})]}
+    )
+    assert "full suite" in (pipeline._stage1_problem(not_full, baseline) or "")
+
+    bad_p2p = valid_task.model_copy(update={"pass_to_pass": ["tests/test_other.py::a"]})
+    assert "pass_to_pass differs" in (pipeline._stage1_problem(bad_p2p, baseline) or "")
+
+    bad_f2p = valid_task.model_copy(
+        update={"fail_to_pass": ["tests/test_feature_sample.py::test_other"]}
+    )
+    assert "fail_to_pass differs" in (pipeline._stage1_problem(bad_f2p, baseline) or "")
+
+
+def test_mutate_resilience_validate_existing_error_and_corrupt_state(
+    stubs: Stubs, sample_task_dir: Path, tmp_path: Path
+) -> None:
+    # Missing mutation_tester or run_mutations FactoryError never blocks task acceptance.
+    saved_tester = stubs.modules_map.pop("mutation_tester")  # type: ignore[attr-defined]
+    res1 = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"], run_mutations=True),
+        run_id="run_20261129_100034",
+        tasks_dir=tmp_path / "mut_t1",
+    )
+    assert res1.tasks[0].status == TaskStatus.HARBOR_PASSED
+    assert any(
+        "mutation testing skipped" in e.message and e.level == "warn"
+        for e in _events("run_20261129_100034")
+    )
+
+    def _boom(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise HarborError("mutant runner exploded")
+
+    stubs.modules_map["mutation_tester"] = saved_tester  # type: ignore[attr-defined]
+    stubs.modules_map["mutation_tester"].run_mutations = _boom  # type: ignore[attr-defined]
+    res2 = pipeline.run_pipeline(
+        _cfg(count=1, axes=["parameter-validation"], run_mutations=True),
+        run_id="run_20261129_100035",
+        tasks_dir=tmp_path / "mut_t2",
+    )
+    assert res2.tasks[0].status == TaskStatus.HARBOR_PASSED
+    assert any(
+        "mutation testing failed: HarborError" in e.message and e.level == "error"
+        for e in _events("run_20261129_100035")
+    )
+
+    # Corrupt state.json is skipped cleanly by load_run_records.
+    corrupt_dir = pipeline.run_dir_for("run_20261129_100035") / "tasks" / "click-99-corrupt"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / "state.json").write_text("{corrupt", encoding="utf-8")
+    loaded = pipeline.load_run_records(pipeline.run_dir_for("run_20261129_100035"))
+    assert "click-99-corrupt" not in loaded
+
+    # Run-level HarborError during validate_existing fails the run and records run.json error.
+    stubs.modules_map["harbor_runner"].validate_task = _boom  # type: ignore[attr-defined]
+    with pytest.raises(HarborError, match="mutant runner exploded"):
+        pipeline.validate_existing(sample_task_dir.parent, run_id="run_20261129_100036")
+    meta = json.loads((pipeline.run_dir_for("run_20261129_100036") / "run.json").read_text())
+    assert meta["status"] == "failed" and "mutant runner exploded" in meta["error"]

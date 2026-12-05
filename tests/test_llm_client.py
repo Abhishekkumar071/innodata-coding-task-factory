@@ -331,7 +331,7 @@ def test_get_llm_client_live_without_key_is_config_error_and_not_retried(monkeyp
 @pytest.mark.parametrize("mode", ["live", "record"])
 def test_get_llm_client_rejects_unsupported_provider(monkeypatch, mode):
     monkeypatch.setattr(llm_client, "get_settings",
-                        lambda: _settings(llm_provider="openai", llm_api_key=SECRET))
+                        lambda: _settings(llm_provider="unknown-llm", llm_api_key=SECRET))
     with pytest.raises(ConfigError, match="Unsupported LLM_PROVIDER"):
         get_llm_client(mode)
 
@@ -880,7 +880,7 @@ def test_fallback_can_be_disabled(monkeypatch, flag):
 
 
 @pytest.mark.parametrize("field,value,needle", [
-    ("llm_fallback_provider", "openai", "Unsupported LLM_FALLBACK_PROVIDER"),
+    ("llm_fallback_provider", "unknown-llm", "Unsupported LLM_FALLBACK_PROVIDER"),
     ("llm_fallback_model", "", "LLM_FALLBACK_MODEL is not set"),
     ("llm_fallback_api_key", None, "LLM_FALLBACK_API_KEY is not set"),
 ])
@@ -932,7 +932,9 @@ def test_build_transport_dispatches_by_provider(monkeypatch):
     assert isinstance(llm_client._build_transport("gemini", "m", GEMINI_KEY),
                       llm_client.GeminiProvider)
     with pytest.raises(ConfigError, match="Unsupported"):
-        llm_client._build_transport("openai", "m", "k")
+        llm_client._build_transport("unknown-llm", "m", "k")
+    assert isinstance(llm_client._build_transport("openai", "m", "k"),
+                      llm_client.OpenAIProvider)
 
 
 def test_real_project_settings_select_groq_primary(monkeypatch):
@@ -1017,3 +1019,246 @@ def test_token_limit_without_fallback_is_a_clear_error():
         call(client)
     assert not isinstance(info.value, LLMResponseInvalid)
     assert rec.order == ["groq"]  # one call, no pointless retries
+
+
+# ================================================================ OpenAI primary / Gemini fallback
+OPENAI_KEY = "sk-proj-test-OPENAI-SECRET-987654"
+
+
+def openai_ok(content=OK, finish_reason="stop"):
+    httpx = pytest.importorskip("httpx")
+    return httpx.Response(200, json={"choices": [{"finish_reason": finish_reason, "message": {
+        "role": "assistant", "content": content}}]})
+
+
+def openai_err(status, message="boom", code=None, type_=None, param=None):
+    httpx = pytest.importorskip("httpx")
+    return httpx.Response(status, json={"error": {"message": message, "code": code,
+                                                  "type": type_, "param": param}})
+
+
+class OpenAIServer:
+    """Scripted OpenAI endpoint (httpx.MockTransport): replies in order, records requests."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+def openai_chain(server: OpenAIServer, gemini_replies, *, max_retries=2, sleeps=None):
+    openai = llm_client.OpenAIProvider("gpt-test", OPENAI_KEY, http_client=groq_http(server))
+    gemini = ScriptedTransport(*gemini_replies) if gemini_replies is not None else None
+    kwargs = {}
+    if gemini is not None:
+        kwargs = {"fallback_provider": "google-genai", "fallback_model": "gemini-2.5-flash",
+                  "fallback_transport_factory": lambda: gemini}
+    client = LLMClient(provider="openai", model="gpt-test", max_retries=max_retries,
+                       transport_factory=lambda: openai,
+                       sleep=sleeps.append if sleeps is not None else (lambda _s: None),
+                       secrets=(OPENAI_KEY, GEMINI_KEY), **kwargs)
+    return client, gemini
+
+
+def test_openai_primary_success_uses_native_json_schema():
+    server = OpenAIServer(openai_ok())
+    client, gemini = openai_chain(server, [OK])
+    assert call(client) == Answer(name="ok", score=1)
+    assert gemini.calls == []  # fallback untouched
+    (request,) = server.requests
+    assert str(request.url) == llm_client.OPENAI_CHAT_COMPLETIONS_URL
+    assert request.headers["Authorization"] == f"Bearer {OPENAI_KEY}"
+    body = json.loads(request.content)
+    assert body["model"] == "gpt-test" and body["temperature"] == 0.0
+    fmt = body["response_format"]
+    assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"] is False
+    assert fmt["json_schema"]["schema"] == Answer.model_json_schema()
+    assert body["messages"][0] == {"role": "system", "content": "sys"}  # no schema duplication
+
+
+@pytest.mark.parametrize("reply,needle", [
+    (lambda: openai_err(401, "Incorrect API key provided", code="invalid_api_key"), "HTTP 401"),
+    (lambda: openai_err(403, "Project does not have access"), "HTTP 403"),
+    (lambda: openai_err(404, "The model `gpt-x` does not exist", code="model_not_found"),
+     "HTTP 404"),
+])
+def test_openai_auth_and_model_errors_are_config_errors_without_fallback(reply, needle):
+    server = OpenAIServer(reply())
+    client, gemini = openai_chain(server, [OK])
+    with pytest.raises(ConfigError, match=needle) as info:
+        call(client)
+    assert gemini.calls == [] and len(server.requests) == 1
+    assert OPENAI_KEY not in str(info.value)
+
+
+def test_openai_rate_limit_is_retried_then_falls_back():
+    server = OpenAIServer(*[openai_err(429, "Rate limit reached for requests",
+                                       code="rate_limit_exceeded")] * 3)
+    sleeps: list[float] = []
+    client, gemini = openai_chain(server, [OK], max_retries=2, sleeps=sleeps)
+    assert call(client).name == "ok"
+    assert len(server.requests) == 3 and len(sleeps) == 2 and len(gemini.calls) == 1
+
+
+def test_openai_rate_limit_recovers_without_fallback():
+    server = OpenAIServer(openai_err(429, "Rate limit reached", code="rate_limit_exceeded"),
+                          openai_ok())
+    client, gemini = openai_chain(server, [OK])
+    assert call(client).name == "ok" and gemini.calls == []
+
+
+def test_openai_quota_exhausted_falls_back_immediately():
+    server = OpenAIServer(openai_err(429, "You exceeded your current quota, please check your "
+                                          "plan and billing details.",
+                                     code="insufficient_quota", type_="insufficient_quota"))
+    sleeps: list[float] = []
+    client, gemini = openai_chain(server, [OK], max_retries=3, sleeps=sleeps)
+    assert call(client).name == "ok"
+    assert len(server.requests) == 1 and sleeps == [] and len(gemini.calls) == 1
+
+
+def test_gemini_style_quota_prose_on_per_minute_limit_is_still_retried():
+    """Gemini uses 'exceeded your current quota ... billing' prose for RPM limits too."""
+    exc = HttpError(429, "RESOURCE_EXHAUSTED. You exceeded your current quota, please check "
+                         "your plan and billing details.")
+    assert llm_client.classify_error(exc) == "rate_limit"
+
+
+def test_openai_tpm_request_too_large_falls_back_immediately():
+    server = OpenAIServer(openai_err(429, "Request too large for gpt-test on tokens per min "
+                                          "(TPM): Limit 30000, Requested 45000.",
+                                     code="rate_limit_exceeded", type_="tokens"))
+    client, gemini = openai_chain(server, [OK], max_retries=3)
+    assert call(client).name == "ok" and len(server.requests) == 1
+
+
+def test_openai_context_window_exceeded_falls_back_immediately():
+    server = OpenAIServer(openai_err(400, "This model's maximum context length is 128000 "
+                                          "tokens. However, your messages resulted in 150000.",
+                                     code="context_length_exceeded"))
+    client, gemini = openai_chain(server, [OK], max_retries=3)
+    assert call(client).name == "ok" and len(server.requests) == 1 and len(gemini.calls) == 1
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_openai_server_errors_retry_then_fall_back(status):
+    server = OpenAIServer(*[openai_err(status, "The server had an error")] * 2)
+    client, gemini = openai_chain(server, [OK], max_retries=1)
+    assert call(client).name == "ok" and len(server.requests) == 2
+
+
+def test_openai_network_timeout_falls_back():
+    httpx = pytest.importorskip("httpx")
+    req = httpx.Request("POST", llm_client.OPENAI_CHAT_COMPLETIONS_URL)
+    server = OpenAIServer(httpx.ReadTimeout("timed out", request=req),
+                          httpx.ConnectError("connection refused", request=req))
+    client, gemini = openai_chain(server, [OK], max_retries=1)
+    assert call(client).name == "ok" and len(gemini.calls) == 1
+
+
+@pytest.mark.parametrize("content", ["{not json", "", None, '{"name": "x"}'])
+def test_openai_malformed_or_empty_reply_retries_then_falls_back(content):
+    server = OpenAIServer(*[openai_ok(content)] * 3)
+    client, gemini = openai_chain(server, [OK], max_retries=2)
+    assert call(client).name == "ok"
+    assert len(server.requests) == 3 and len(gemini.calls) == 1
+    second = json.loads(server.requests[1].content)["messages"][1]["content"]
+    assert "previous reply was rejected" in second  # repair feedback on the retry
+
+
+def test_openai_truncated_reply_is_never_returned(caplog):
+    server = OpenAIServer(*[openai_ok('{"name": "ok", "sco', finish_reason="length")] * 2)
+    client, gemini = openai_chain(server, ["{bad"] * 2, max_retries=1)
+    with caplog.at_level("WARNING", logger="task_factory.llm_client"), \
+            pytest.raises(LLMResponseInvalid, match="All LLM providers failed"):
+        call(client)
+    assert "output token limit" in caplog.text
+
+
+def test_openai_model_rejecting_temperature_is_retried_without_it():
+    server = OpenAIServer(openai_err(400, "Unsupported value: 'temperature' does not support "
+                                          "0.0 with this model.", code="unsupported_value",
+                                     param="temperature"),
+                          openai_ok(), openai_ok())
+    client, gemini = openai_chain(server, [OK])
+    assert call(client).name == "ok" and call(client).name == "ok"
+    bodies = [json.loads(r.content) for r in server.requests]
+    assert "temperature" in bodies[0]
+    assert "temperature" not in bodies[1] and "temperature" not in bodies[2]  # remembered
+    assert gemini.calls == []
+
+
+def test_openai_plain_bad_request_does_not_fall_back():
+    server = OpenAIServer(openai_err(400, "Invalid 'messages[0].role'", code="invalid_value",
+                                     param="messages"))
+    client, gemini = openai_chain(server, [OK])
+    with pytest.raises(LLMError, match="HTTP 400, not retried"):
+        call(client)
+    assert gemini.calls == []
+
+
+def test_openai_and_gemini_both_unavailable():
+    server = OpenAIServer(*[openai_err(503, "overloaded")] * 2)
+    client, gemini = openai_chain(server, [HttpError(503, "UNAVAILABLE")] * 2, max_retries=1)
+    with pytest.raises(LLMError) as info:
+        call(client)
+    message = str(info.value)
+    assert "All LLM providers failed" in message
+    assert "OpenAI: server_error after 2 attempt(s)" in message
+    assert "Gemini: server_error after 2 attempt(s)" in message
+    assert OPENAI_KEY not in message
+
+
+def test_openai_missing_key_or_model_is_config_error(monkeypatch):
+    monkeypatch.setattr(llm_client, "get_settings",
+                        lambda: _settings(llm_provider="openai", llm_model="gpt-test"))
+    with pytest.raises(ConfigError, match="LLM_API_KEY is not set"):
+        get_llm_client("live")
+    with pytest.raises(ConfigError, match="model is not set"):
+        llm_client.OpenAIProvider("", OPENAI_KEY, http_client=object())
+
+
+def test_openai_primary_gemini_fallback_from_settings(monkeypatch):
+    settings = _settings(llm_provider="openai", llm_model="gpt-test", llm_api_key=OPENAI_KEY,
+                         llm_fallback_enabled=True, llm_fallback_provider="google-genai",
+                         llm_fallback_model="gemini-2.5-flash", llm_fallback_api_key=GEMINI_KEY,
+                         llm_max_retries=0)
+    monkeypatch.setattr(llm_client, "get_settings", lambda: settings)
+    transports = {"openai": ScriptedTransport(HttpError(503)),
+                  "google-genai": ScriptedTransport(OK)}
+    monkeypatch.setattr(llm_client, "_build_transport",
+                        lambda provider, model, key: transports[provider])
+    client = get_llm_client("live")
+    client._sleep = lambda _s: None
+    assert (client.provider, client.fallback_provider) == ("openai", "google-genai")
+    assert call(client).name == "ok"
+    assert OPENAI_KEY not in repr(client) and GEMINI_KEY not in repr(client)
+
+
+def test_openai_logs_never_leak_keys(caplog):
+    server = OpenAIServer(openai_err(503, f"error for {OPENAI_KEY}"))
+    client, _ = openai_chain(server, [OK], max_retries=0)
+    with caplog.at_level("INFO", logger="task_factory.llm_client"):
+        call(client)
+    assert "Primary LLM provider: OpenAI" in caplog.text
+    assert "Switching to fallback provider: Gemini" in caplog.text
+    assert OPENAI_KEY not in caplog.text and GEMINI_KEY not in caplog.text
+
+
+@pytest.mark.parametrize("exc,category", [
+    (HttpError(429, "insufficient_quota"), "quota_exhausted"),
+    (HttpError(429, "Request too large for model on tokens per min"), "token_limit"),
+    (HttpError(400, "context_length_exceeded"), "context_limit"),
+    (HttpError(400, "The input token count (2000000) exceeds the maximum number of tokens "
+                    "allowed (1048576)."), "context_limit"),
+    (HttpError(413, "Payload Too Large"), "invalid_request"),
+    (HttpError(429, "Rate limit reached"), "rate_limit"),
+])
+def test_body_aware_classification(exc, category):
+    assert llm_client.classify_error(exc) == category

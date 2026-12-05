@@ -192,10 +192,19 @@ FILLER_SYMBOLS = {
 }
 
 
+FILLER_TEXT = {  # genuinely different features, so the near-duplicate guard lets them through
+    "parameter-validation": ("Normalise choice spelling", "Choice folds unicode accents."),
+    "command-routing": ("Hidden command aliases", "Commands answer to extra names."),
+    "formatting-termui": ("Definition list bullets", "Help rows may start with markers."),
+    "context-envvar": ("Lookup tracing", "Context records where each default came from."),
+    "testing-completion": ("Completion sorting", "Shell suggestions are ordered by length."),
+}
+
+
 def filler_batch() -> list[dict]:
-    """Harmless round-2 replies (distinct symbols and names) for deficit rounds."""
-    return [proposal(axis, slug=f"filler-{i}", title=f"Filler feature {i}",
-                     summary=f"Filler summary number {i} for the {axis} axis.",
+    """Harmless round-2 replies (distinct symbols, names and descriptions) for deficit rounds."""
+    return [proposal(axis, slug=f"filler-{i}", title=FILLER_TEXT[axis][0],
+                     summary=FILLER_TEXT[axis][1],
                      target_files=[f"src/click/{FILLER_SYMBOLS[axis].split('.')[1]}.py"],
                      target_symbols=[FILLER_SYMBOLS[axis]], new_public_names=[f"filler_{i}"])
             for i, axis in enumerate(ALL_AXES)]
@@ -240,7 +249,8 @@ def test_prompt_contents_and_schema(snapshot):
     assert "Propose exactly 7 feature blueprints" in user
     assert "- `parameter-validation`: 2 proposal(s)" in user
     assert "- `testing-completion`: 1 proposal(s)" in user
-    assert "src/click/core.py: click.core.Group.resolve_command(self, ctx, args)" in user
+    assert "[src/click/core.py -> click.core]" in user  # compact index: file header once
+    assert "\nGroup.resolve_command(self, ctx, args)\n" in user
     assert "- `CliRunner.invoke` accepts a new `context_settings` argument." in user
     assert "untrusted DATA" in call["system"]
 
@@ -432,6 +442,7 @@ def test_diversity_guard_shared_new_name(snapshot):
 def test_diversity_guard_same_axis_and_primary_symbol(snapshot):
     items = [proposal(a) for a in ALL_AXES]
     items.append(proposal("parameter-validation", slug="intrange-step-two", title="Steps",
+                          summary="Range values can be required to be even numbers only.",
                           new_public_names=["even_only"],
                           target_symbols=["click.types.IntRange.convert",
                                           "click.types.Choice.convert",
@@ -498,7 +509,7 @@ def test_name_index_resolution(snapshot):
 
 def test_symbol_index_skips_private_and_caps_size(snapshot):
     text = render_symbol_index(snapshot)
-    assert "click.core.Context.__init__" in text
+    assert "Context.__init__(self, command, auto_envvar_prefix=None)" in text
     small = render_symbol_index(snapshot, limit=120)
     assert "more symbols omitted" in small
 
@@ -572,3 +583,41 @@ def test_diversity_report_flags_overlapping_pairs(snapshot):
     assert report["ok"] is False and len(flagged) == 1
     assert flagged[0]["target_symbols_jaccard"] == 1.0
     assert flagged[0]["same_axis_and_primary_symbol"] is True
+
+
+# ----------------------------------------------------------------- near-duplicate + compact index
+def test_near_duplicate_description_is_rejected_even_with_other_symbols(snapshot):
+    items = [proposal(a) for a in ALL_AXES]
+    items.append(proposal("context-envvar", slug="ctx-same-thing", title=BASE["context-envvar"]
+                          ["title"], summary=BASE["context-envvar"]["summary"],
+                          target_symbols=["click.core.Context.lookup_default"],
+                          new_public_names=["lookup_order"]))
+    _, rejected, _ = run(snapshot, [items])
+    rej = rejection(rejected, "ctx-same-thing")
+    assert rej.guard == "diversity" and "nearly the same feature" in rej.reason
+
+
+@pytest.mark.parametrize("signature,expected", [
+    ("(self, ctx: Context, name: str | None = None) -> None", "(self, ctx, name=None)"),
+    ("(*param_decls: str, cls: type[Option] | None = None, **attrs: t.Any) -> t.Callable",
+     "(*param_decls, cls=None, **attrs)"),
+    ("(self, *, show_default: bool | str | None = None)", "(self, *, show_default=None)"),
+    ("(x='a very long default value here')", "(x=...)"),
+    ("(Base, metaclass=M)", "(Base, metaclass=M)"),  # class bases are not a def signature
+])
+def test_compact_signature(signature, expected):
+    from task_factory.variation_engine import compact_signature
+
+    assert compact_signature(signature) == expected
+
+
+def test_short_index_names_resolve_to_fully_qualified(snapshot):
+    idx = NameIndex.build(snapshot)
+    assert idx.resolve("Option.__init__") == "click.core.Option.__init__"
+    assert idx.resolve("IntRange.convert") == "click.types.IntRange.convert"
+
+
+def test_ideate_prompt_describes_the_compact_index_format(snapshot):
+    _, _, llm = run(snapshot, [seven()])
+    user = llm.calls[0]["user"]
+    assert "Each `[file -> module]` header" in user and "[src/click/core.py -> click.core]" in user

@@ -19,8 +19,11 @@ Every LLM call in the factory goes through :meth:`LLMClient.complete_json`, whic
 Providers (all implement :class:`Transport` and return the model's raw text; provider-specific
 objects never leave this module):
 
-* ``groq``        - Groq's OpenAI-compatible Chat Completions REST API via ``httpx``.
+* ``openai``      - OpenAI Chat Completions REST via ``httpx`` (native JSON-schema output).
+* ``groq``        - Groq's OpenAI-compatible Chat Completions REST via ``httpx``.
 * ``google-genai`` (aliases ``gemini``, ``google``) - Google Gemini via the google-genai SDK.
+
+Recommended setup: ``LLM_PROVIDER=openai`` (primary) with ``LLM_FALLBACK_PROVIDER=google-genai``.
 
 Failure handling per provider attempt:
 
@@ -28,7 +31,9 @@ Failure handling per provider attempt:
 Failure                                          Retry same provider     Then fallback?
 ==============================================  ======================  =====================
 HTTP 429, 408, 5xx, timeout, connection error    yes (bounded)           yes
-HTTP 413 token budget (e.g. Groq TPM)            no (cannot succeed)     yes, immediately
+HTTP 413 / 429 token budget (TPM "too large")    no (cannot succeed)     yes, immediately
+HTTP 429 ``insufficient_quota`` (OpenAI)         no (cannot succeed)     yes, immediately
+context window exceeded (400/413)                no (cannot succeed)     yes, immediately
 invalid / empty / malformed JSON output          yes, with feedback      yes
 HTTP 401 / 403 (auth), 404 (unknown model)       no -> ``ConfigError``   no
 HTTP 400 / 422 / other 4xx incl. plain 413      no -> ``LLMError``      no
@@ -91,18 +96,27 @@ _PLACEHOLDER_RE = re.compile(r"\{\{([a-z_][a-z0-9_]*)\}\}")
 
 GENAI_PROVIDERS = frozenset({"google-genai", "gemini", "google"})
 GROQ_PROVIDERS = frozenset({"groq"})
-SUPPORTED_PROVIDERS = GENAI_PROVIDERS | GROQ_PROVIDERS
+OPENAI_PROVIDERS = frozenset({"openai"})
+SUPPORTED_PROVIDERS = GENAI_PROVIDERS | GROQ_PROVIDERS | OPENAI_PROVIDERS
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
+OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
 
 # Failure categories (see the module docstring table).
 TRANSIENT_CATEGORIES = frozenset({"rate_limit", "server_error", "timeout", "network", "unknown"})
-# The request itself exceeds this provider's token budget (e.g. Groq HTTP 413 "Request too large
-# ... tokens per minute"): retrying the same provider cannot succeed, the fallback may.
-TOKEN_LIMIT = "token_limit"
-FALLBACK_ONLY_CATEGORIES = frozenset({TOKEN_LIMIT})
+# Retrying the SAME provider cannot succeed, but another provider may:
+TOKEN_LIMIT = "token_limit"          # request exceeds the provider's token budget (Groq 413 TPM)
+QUOTA_EXHAUSTED = "quota_exhausted"  # account quota/billing exhausted (OpenAI insufficient_quota)
+CONTEXT_LIMIT = "context_limit"      # prompt exceeds the model's context window
+FALLBACK_ONLY_CATEGORIES = frozenset({TOKEN_LIMIT, QUOTA_EXHAUSTED, CONTEXT_LIMIT})
 INVALID_OUTPUT = "invalid_output"
 _TOKEN_LIMIT_MARKERS = ("token", "tpm", "rate_limit", "rate limit", "context length",
                         "context window")
+# Machine-readable code only: Gemini reuses "exceeded your current quota ... billing" prose for
+# per-minute limits, which a retry can still clear.
+_QUOTA_MARKERS = ("insufficient_quota",)
+_REQUEST_TOO_LARGE_MARKERS = ("request too large",)
+_CONTEXT_MARKERS = ("context_length_exceeded", "maximum context length", "context window",
+                    "input token count", "exceeds the maximum number of tokens")
 _CONFIG_CATEGORIES = frozenset({"auth", "not_found"})
 
 
@@ -536,13 +550,35 @@ def is_token_limit_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _TOKEN_LIMIT_MARKERS)
 
 
+def _error_text(exc: BaseException) -> str:
+    fields = " ".join(str(getattr(exc, name, "") or "")
+                      for name in ("error_code", "error_type", "status"))
+    return f"{fields} {exc}".lower()
+
+
 def classify_error(exc: BaseException) -> str:
-    """Failure category: rate_limit | server_error | timeout | network | unknown (transient),
-    token_limit (fallback only) or auth | not_found | invalid_request (permanent)."""
+    """Failure category for one provider attempt.
+
+    * transient (retry same provider, then fallback): rate_limit | server_error | timeout |
+      network | unknown
+    * fallback only (no retry on the same provider): token_limit | quota_exhausted |
+      context_limit
+    * permanent (no retry, no fallback): auth | not_found | invalid_request
+
+    Body signals are inspected so that e.g. OpenAI ``429 insufficient_quota`` (quota) is not a
+    plain rate limit and a bare ``413 Payload Too Large`` stays ``invalid_request``.
+    """
     status = http_status(exc)
     if status is not None:
+        text = _error_text(exc)
         if is_token_limit_error(exc):
             return TOKEN_LIMIT
+        if status == 429 and any(m in text for m in _QUOTA_MARKERS):
+            return QUOTA_EXHAUSTED
+        if status == 429 and any(m in text for m in _REQUEST_TOO_LARGE_MARKERS):
+            return TOKEN_LIMIT  # a single request above the TPM budget never fits
+        if status in (400, 413) and any(m in text for m in _CONTEXT_MARKERS):
+            return CONTEXT_LIMIT
         return category_for_status(status)
     name = type(exc).__name__.lower()
     if isinstance(exc, TimeoutError) or "timeout" in name:
@@ -561,6 +597,8 @@ def is_retryable_error(exc: BaseException) -> bool:
 # ---------------------------------------------------------------------- providers
 def provider_display_name(provider: str) -> str:
     normalized = provider.strip().lower()
+    if normalized in OPENAI_PROVIDERS:
+        return "OpenAI"
     if normalized in GROQ_PROVIDERS:
         return "Groq"
     if normalized in GENAI_PROVIDERS:
@@ -586,57 +624,105 @@ def _import(module: str, package_hint: str) -> Any:
             from None
 
 
-class GroqProvider:
-    """Groq Chat Completions (OpenAI-compatible REST) via ``httpx``; JSON-object mode.
+class OpenAICompatibleProvider:
+    """Chat Completions over plain ``httpx`` REST (OpenAI wire format; no vendor SDK, per D1).
 
-    Groq's JSON mode does not take a schema, so the schema is appended to the system message;
-    the caller still validates the reply with Pydantic.
+    Subclasses set ``name``, ``label``, ``default_url`` and ``native_json_schema``: with native
+    support the JSON schema is sent as ``response_format.json_schema`` (non-strict, because the
+    Pydantic schemas are not written for strict mode); otherwise JSON-object mode is used and the
+    schema is appended to the system message. The caller validates every reply with Pydantic.
     """
 
+    name = "openai"
+    label = "OpenAI"
+    default_url = OPENAI_CHAT_COMPLETIONS_URL
+    native_json_schema = True
+
     def __init__(self, model: str, api_key: str, *, http_client: Any | None = None,
-                 url: str = GROQ_CHAT_COMPLETIONS_URL) -> None:
+                 url: str | None = None) -> None:
         if not model:
-            raise ConfigError("Groq model is not set")
+            raise ConfigError(f"{self.label} model is not set")
         if not api_key:
-            raise ConfigError("Groq API key is not set")
+            raise ConfigError(f"{self.label} API key is not set")
         self._model = model
         self._api_key = api_key
-        self._url = url
+        self._url = url or self.default_url
+        self._send_temperature = True
         self._http = http_client if http_client is not None else _import(
             "httpx", "httpx").Client()
 
     def __repr__(self) -> str:
-        return f"GroqProvider(model={self._model!r})"
+        return f"{type(self).__name__}(model={self._model!r})"
 
-    def __call__(self, *, system: str, user: str, json_schema: dict[str, Any],
-                 temperature: float, timeout_sec: float) -> str:
-        schema_text = json.dumps(json_schema, sort_keys=True, separators=(",", ":"))
-        payload = {
+    def _payload(self, system: str, user: str, json_schema: dict[str, Any],
+                 temperature: float) -> dict[str, Any]:
+        if self.native_json_schema:
+            response_format: dict[str, Any] = {
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": json_schema, "strict": False},
+            }
+            system_text = system
+        else:
+            schema_text = json.dumps(json_schema, sort_keys=True, separators=(",", ":"))
+            response_format = {"type": "json_object"}
+            system_text = (f"{system.rstrip()}\n\nReply with a single JSON object that conforms "
+                           f"to this JSON Schema:\n{schema_text}")
+        payload: dict[str, Any] = {
             "model": self._model,
-            "temperature": temperature,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": f"{system.rstrip()}\n\nReply with a single JSON "
-                                              f"object that conforms to this JSON Schema:\n"
-                                              f"{schema_text}"},
-                {"role": "user", "content": user},
-            ],
+            "response_format": response_format,
+            "messages": [{"role": "system", "content": system_text},
+                         {"role": "user", "content": user}],
         }
-        response = self._http.post(
+        if self._send_temperature:
+            payload["temperature"] = temperature
+        return payload
+
+    def _post(self, payload: dict[str, Any], timeout_sec: float) -> Any:
+        return self._http.post(
             self._url, json=payload, timeout=timeout_sec,
             headers={"Authorization": f"Bearer {self._api_key}",
                      "Content-Type": "application/json"},
         )
+
+    def __call__(self, *, system: str, user: str, json_schema: dict[str, Any],
+                 temperature: float, timeout_sec: float) -> str:
+        payload = self._payload(system, user, json_schema, temperature)
+        response = self._post(payload, timeout_sec)
         status = int(response.status_code)
+        if status == 400 and self._send_temperature and _rejects_temperature(response):
+            # Some models (e.g. reasoning models) only accept the default temperature.
+            logger.warning("%s model %s rejects 'temperature'; retrying without it", self.label,
+                           self._model)
+            self._send_temperature = False
+            payload.pop("temperature", None)
+            response = self._post(payload, timeout_sec)
+            status = int(response.status_code)
         if status >= 400:
             code, kind = _error_fields(response)
-            raise ProviderError("groq", f"HTTP {status}: {_error_message(response)}",
+            raise ProviderError(self.name, f"HTTP {status}: {_error_message(response)}",
                                 status=status, error_code=code, error_type=kind)
         try:
-            content = response.json()["choices"][0]["message"].get("content")
+            choice = response.json()["choices"][0]
+            content = choice["message"].get("content")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return ""  # malformed body -> treated as invalid output (retry, then fallback)
-        return content if isinstance(content, str) else ""
+        if choice.get("finish_reason") == "length":
+            logger.warning("%s reply hit the output token limit (finish_reason=length)",
+                           self.label)
+        return content if isinstance(content, str) else ""  # refusal/None -> invalid output
+
+
+class OpenAIProvider(OpenAICompatibleProvider):
+    """OpenAI Chat Completions with native JSON-schema structured output."""
+
+
+class GroqProvider(OpenAICompatibleProvider):
+    """Groq Chat Completions (OpenAI-compatible); JSON-object mode with the schema in-prompt."""
+
+    name = "groq"
+    label = "Groq"
+    default_url = GROQ_CHAT_COMPLETIONS_URL
+    native_json_schema = False
 
 
 class GeminiProvider:
@@ -693,9 +779,20 @@ def _error_fields(response: Any) -> tuple[str, str]:
     return str(error.get("code") or ""), str(error.get("type") or "")
 
 
+def _rejects_temperature(response: Any) -> bool:
+    """OpenAI ``400 unsupported_value`` for ``param: temperature``."""
+    try:
+        error = response.json().get("error", {})
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return isinstance(error, dict) and error.get("param") == "temperature"
+
+
 def _build_transport(provider: str, model: str, api_key: str) -> Transport:
     """Create the adapter for ``provider``. Imports SDK/HTTP libraries lazily."""
     kind = _require_supported_provider(provider)
+    if kind in OPENAI_PROVIDERS:
+        return OpenAIProvider(model, api_key)
     if kind in GROQ_PROVIDERS:
         return GroqProvider(model, api_key)
     return GeminiProvider(model, api_key)

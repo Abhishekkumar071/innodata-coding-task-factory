@@ -24,7 +24,7 @@ def test_defaults_are_pinned_values():
     assert s.pytest_pin == PINNED_PYTEST_VERSION == "9.0.2"
     assert s.click_repo_url == "https://github.com/pallets/click.git"
     assert s.upstream_changes_path == Path("artifacts/upstream/CHANGES.md")
-    assert (s.llm_provider, s.llm_model, s.llm_mode) == ("groq", "llama-3.3-70b-versatile", "live")
+    assert (s.llm_provider, s.llm_model, s.llm_mode) == ("openai", "gpt-4o", "live")
     assert s.llm_api_key is None
     assert s.llm_fallback_enabled is False
     assert (s.llm_fallback_provider, s.llm_fallback_model) == ("google-genai", "gemini-2.5-flash")
@@ -58,7 +58,7 @@ def test_env_overrides_and_type_coercion():
 def test_empty_values_mean_default():
     s = load_settings(environ={"LLM_API_KEY": "", "LLM_MODEL": "   "}, env_file=None)
     assert s.llm_api_key is None
-    assert s.llm_model == "llama-3.3-70b-versatile"
+    assert s.llm_model == "gpt-4o"
 
 
 # ------------------------------------------------------------- Decision D1: fallback settings
@@ -256,3 +256,38 @@ def test_get_settings_is_cached_and_reads_environment(monkeypatch, tmp_path):
     assert get_settings() is first  # cached
     get_settings.cache_clear()
     assert get_settings().llm_model == "from-env"
+
+
+# ------------------------------------------------- Decision D1 final: OpenAI + Gemini fallback
+def test_openai_primary_with_gemini_fallback_enabled_loads_cleanly():
+    s = load_settings(
+        environ={
+            "LLM_API_KEY": SECRET,
+            "LLM_FALLBACK_ENABLED": "true",
+            "LLM_FALLBACK_API_KEY": FALLBACK_SECRET,
+        },
+        env_file=None,
+    )
+    assert (s.llm_provider, s.llm_model) == ("openai", "gpt-4o")
+    assert s.llm_fallback_enabled is True
+    assert (s.llm_fallback_provider, s.llm_fallback_model) == ("google-genai", "gemini-2.5-flash")
+    assert s.require_llm_api_key() == SECRET
+    assert s.llm_fallback_api_key.get_secret_value() == FALLBACK_SECRET
+
+
+def test_default_settings_build_llm_client_single_key_and_with_fallback(monkeypatch):
+    """The shipped defaults work with only LLM_API_KEY, and with both keys + the flag on."""
+    from task_factory.llm_client import get_llm_client  # transports are lazy: no network
+
+    monkeypatch.setenv("LLM_API_KEY", SECRET)
+    get_settings.cache_clear()
+    client = get_llm_client("live")
+    assert (client.provider, client.model, client.fallback_provider) == ("openai", "gpt-4o", None)
+    assert SECRET not in repr(client)
+
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "true")
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", FALLBACK_SECRET)
+    get_settings.cache_clear()
+    client = get_llm_client("live")
+    assert (client.provider, client.fallback_provider) == ("openai", "google-genai")
+    assert SECRET not in repr(client) and FALLBACK_SECRET not in repr(client)

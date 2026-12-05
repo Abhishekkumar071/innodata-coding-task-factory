@@ -744,3 +744,61 @@ def test_returned_task_round_trips_as_json(blueprint, snapshot, baseline, sandbo
     data = json.loads(task.model_dump_json())
     assert data["blueprint"]["task_id"] == "click-07-result-elapsed-time"
     assert b"\r" not in task.instruction_md.encode()
+
+
+# ----------------------------------------------------------------- token-efficient file context
+def _big_module(n: int = 700) -> str:
+    head = '"""Big module."""\nimport os\n\n\n'
+    body = "".join(f"def helper_{i}(x):\n    return x + {i}\n\n\n" for i in range(n))
+    target = ("class Runner:\n    \"\"\"Runs things.\"\"\"\n\n    mode = 'fast'\n\n"
+              "    def start(self):\n        return 'started'\n\n"
+              "    def stop(self):\n        return 'stopped'\n")
+    return head + body + target
+
+
+def test_small_files_are_sent_whole():
+    text = synthesizer.file_context(TESTING, ORIGINAL, ["click.testing.CliRunner.invoke"])
+    assert text.startswith(f'<repository_data path="{TESTING}">') and "class CliRunner:" in text
+    assert "excerpt" not in text
+
+
+def test_large_files_are_sent_as_exact_excerpts():
+    big = _big_module()
+    text = synthesizer.file_context("src/click/big.py", big, ["click.big.Runner.stop"])
+    assert 'excerpt="true"' in text and len(text) < len(big) / 5
+    assert "import os" in text  # import header
+    assert "class Runner:" in text and "mode = 'fast'" in text  # class header for a method
+    assert "    def stop(self):\n        return 'stopped'" in text  # target, verbatim
+    assert "click.big.helper_100 (line" in text  # outline, not body
+    assert "more)" in text  # outline capped at MAX_OUTLINE_ENTRIES
+    assert "return x + 100" not in text and "return x + 350" not in text
+
+
+def test_search_copied_from_an_excerpt_applies_to_the_full_file(tmp_path):
+    big = _big_module()
+    mirror = tmp_path / "m"
+    (mirror / "src/click").mkdir(parents=True)
+    (mirror / "src/click/big.py").write_text(big, encoding="utf-8", newline="\n")
+    snap = RepoSnapshot(base_commit=PINNED_BASE_COMMIT, mirror_path=str(mirror),
+                        source_files=["src/click/big.py"], symbols=[], test_files=[])
+    edit = SourceEdit(path="src/click/big.py",
+                      search="    def stop(self):\n        return 'stopped'\n",
+                      replace="    def stop(self, force=False):\n        return 'stopped'\n")
+    files, problems = apply_edits([edit], snap, {"src/click/big.py": big})
+    assert problems == [] and "def stop(self, force=False)" in files["src/click/big.py"]
+    assert files["src/click/big.py"].count("def helper_") == 700
+
+
+def test_unknown_targets_fall_back_to_the_whole_file():
+    big = _big_module()
+    text = synthesizer.file_context("src/click/big.py", big, ["click.other.Missing"])
+    assert "excerpt" not in text and "return x + 350" in text
+
+
+def test_events_are_single_line_for_the_ui(blueprint, snapshot, baseline, sandbox):
+    leaky = INSTRUCTION + '\n    raise ValueError("elapsed_seconds must be >= 0")\n'
+    _, _, events = synth(blueprint, snapshot, baseline, reply(instruction=leaky),
+                         revisions=[revision()])
+    assert events and all("\n" not in m and len(m) <= synthesizer.MAX_EVENT_MESSAGE_CHARS
+                          for _, m in events)
+    assert any("revising instruction only" in m and "LeakageDetected" in m for _, m in events)
