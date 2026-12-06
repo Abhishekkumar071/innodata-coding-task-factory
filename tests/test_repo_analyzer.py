@@ -475,5 +475,8 @@ def test_symbol_spans_cover_decorators_methods_and_conditionals():
     assert lines[start - 1].startswith("class Context") and "def deep" in lines[end - 1]
     m_start, _ = spans["click.core.Context.meta"]
     assert lines[m_start - 1].strip() == "@property"  # decorator included
+    fn_start, fn_end = spans["click.core.make"]
+    assert lines[fn_start - 1].strip() == "@overload"
+    assert "return x" in lines[fn_end - 1]
     assert "click.core.Context.Inner.deep" in spans and "click.core.fallback" in spans
     assert symbol_spans("def broken(:\n", "src/click/x.py") == {}
