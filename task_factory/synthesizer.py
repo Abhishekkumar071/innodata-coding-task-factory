@@ -175,6 +175,7 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
     f2p_floor = 0
     stage1_no = 0
     problems: list[str] = []
+    proven_edits: list[SourceEdit] | None = None
 
     for generation in range(1, max_generations + 1):
         emit("info", f"generation {generation}/{max_generations}")
@@ -193,9 +194,20 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
             emit("warn", "LLM reply invalid; regenerating")
             continue
 
+        active_edits = response.edits
         candidate, problems, new_names = check_candidate(
             response, snapshot, originals, ctx.test_filename, ctx.base_names, ctx.importable,
             floor)
+        if candidate is None and proven_edits is not None and response.edits != proven_edits:
+            fallback_resp = response.model_copy(update={"edits": proven_edits})
+            fb_cand, fb_probs, fb_names = check_candidate(
+                fallback_resp, snapshot, originals, ctx.test_filename, ctx.base_names,
+                ctx.importable, floor)
+            if fb_cand is not None:
+                candidate, problems, new_names = fb_cand, fb_probs, fb_names
+                active_edits = proven_edits
+                emit("info", f"generation {generation}: kept proven Oracle-passing edits while "
+                             "retrying repaired tests")
         if candidate is None:
             emit("warn", f"host guards rejected generation {generation}: {problems[0][:200]}")
             files = apply_edits(response.edits, snapshot, originals)[0]
@@ -216,6 +228,10 @@ def synthesize_task(blueprint: FeatureBlueprint, snapshot: RepoSnapshot,
             if not stage1_passed(result):
                 break
         assert result is not None
+        if result.oracle_passed and (
+            result.base_summary is None or not result.base_summary.p2p_not_passed
+        ):
+            proven_edits = list(active_edits)
         effective, valid_f2p = _effective_strength(candidate.feature_test_code, result)
         floor = effective if floor is None else FeatureTestStrength(
             max(floor.tests, effective.tests), max(floor.asserts, effective.asserts))
@@ -966,7 +982,7 @@ def spec_test_problems(instruction: str, test_code: str, new_names: set[str],
 
     def stated(text: str) -> bool:
         parts = [" ".join(p.split()) for p in text.split("\n") if p.strip()]
-        return all(p in flat for p in parts)
+        return all(p in flat or p.replace("\\", "\\\\") in flat for p in parts)
 
     def known_to_click(text: str) -> bool:
         parts = [p.strip() for p in text.split("\n") if p.strip()]
@@ -1044,14 +1060,23 @@ def stage1_feedback(result: PrecheckResult) -> str:
         errors = f"; {'; '.join(base.errors)}" if base and base.errors else ""
         lines = ["BASE RUN FAILED (original code without your edits: every feature test must "
                  f"fail and every existing test must pass{errors})."]
+        if result.oracle_passed:
+            lines.append("YOUR CODE EDITS ALREADY PASSED 100% OF ORACLE AND REGRESSION TESTS "
+                         "(reward 1.0): keep those EXACT SAME edits unchanged and ONLY fix the "
+                         "base-passing tests below.")
         if base:
             not_failing = sorted(set(result.fail_to_pass) - set(base.f2p_not_passed))
             if not_failing:
                 lines.append("These feature tests PASS on the original code, so they do not test "
                              "the new feature; make each one depend on the new behaviour: "
                              + ", ".join(_test_name(n) for n in not_failing)
-                             + " (rewrite them to require the new feature, or replace/remove "
-                               "unchanged-compatibility tests).")
+                             + " (Option 1: DELETE these base-passing tests if at least 3 other "
+                               "feature tests still fail on original click. Option 2: rewrite each "
+                               "to require the new feature — e.g. record hook calls like "
+                               "called.append(...) and assert called == [expected] on valid "
+                               "pass-through cases, or assert the new attribute/default directly — "
+                               "never leave a test that only runs unchanged click errors or "
+                               "unchanged --help output).")
             if base.p2p_not_passed:
                 lines.append("Existing click tests fail on the original code while your test "
                              "module is present (side effects at import time?): "
@@ -1063,6 +1088,16 @@ def stage1_feedback(result: PrecheckResult) -> str:
 
 def _test_name(node_id: str) -> str:
     return node_id.split("::", 1)[1] if "::" in node_id else node_id
+
+
+def _error_headline(block: str) -> str:
+    """Extract the call line, ``E ...`` assertion/exception lines, and location summary."""
+    lines = block.splitlines()
+    gt = next((ln.strip() for ln in lines if ln.lstrip().startswith("> ")), "")
+    err = [ln.strip() for ln in lines if re.match(r"^\s*E\s+\S", ln)][-2:]
+    loc = [ln.strip() for ln in lines if re.match(r"^\S+\.py:\d+:", ln)][-1:]
+    parts = [p for p in (gt, *err, *loc) if p]
+    return "\n".join(dict.fromkeys(parts))
 
 
 def _failure_details(log_path: Path | None, node_ids: list[str]) -> str:
@@ -1086,11 +1121,16 @@ def _failure_details(log_path: Path | None, node_ids: list[str]) -> str:
         block = blocks.get(key)
         if not block:
             continue
-        block = block[-MAX_FAILURE_DETAIL_CHARS:]
-        if total + len(block) > MAX_FAILURE_DETAILS_TOTAL:
+        headline = _error_headline(block)
+        if len(block) > 400 and headline:
+            tail_budget = max(300, MAX_FAILURE_DETAIL_CHARS - len(headline) - 6)
+            formatted = f"{headline}\n...\n{block[-tail_budget:]}"
+        else:
+            formatted = block[-MAX_FAILURE_DETAIL_CHARS:]
+        if total + len(formatted) > MAX_FAILURE_DETAILS_TOTAL:
             break
-        details.append(f"--- failure of {key} ---\n{block}")
-        total += len(block)
+        details.append(f"--- failure of {key} ---\n{formatted}")
+        total += len(formatted)
     return "\n".join(details)
 
 

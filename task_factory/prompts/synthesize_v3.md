@@ -27,7 +27,10 @@ Edit rules (`edits`, a list of objects `{"path", "search", "replace"}`):
   "..." or comments.
 - Large files are shown as excerpts. Lines such as `<<< lines 120-180 >>>` and the outline are
   markers, NOT file text: never put them in `search`. Copy `search` only from inside one
-  excerpt, and only change code you can see.
+  excerpt, and only change code you can see. In `src/click/core.py`, `Group.command` and
+  `Group.group` share identical `self.add_command(cmd) ... return decorator` lines: always include
+  the distinguishing `def decorator(...) -> Command:` (or `-> Group:`) line above so `search`
+  matches once.
 - `replace` is the complete new, syntactically valid text for that location (it replaces the
   whole `search` text). To insert code, search for an existing anchor (e.g. the last lines of
   the preceding function) and repeat that anchor at the start of `replace`.
@@ -37,7 +40,12 @@ Edit rules (`edits`, a list of objects `{"path", "search", "replace"}`):
   behaviour and the existing test suite must keep working unchanged: never alter default
   `HelpFormatter.write` / `Command.format_help` output or inject synthetic text when the new
   feature is not explicitly configured (never call `self.write_usage`/`self.write_dl` recursively
-  inside `HelpFormatter.write`).
+  inside `HelpFormatter.write`). If adding options to `Group.add_command` that tests pass via
+  `@group.command(...)`, intercept/handle those kwargs in `Group.command` too so `Command.__init__`
+  does not reject unexpected keyword arguments. For `ParamType` lifecycle hooks that run after
+  conversion (such as `validate()`), subclasses often override `convert()` without calling
+  `super().convert()`; invoke the hook inside `ParamType.__call__()` right after
+  `self.convert(value, param, ctx)`, not only inside `ParamType.convert()`.
 - Never use or mention: `subprocess`, `socket`, `os.system`, `urllib`, `requests`,
   `http.client`, `sys.modules`, `pytest`, `conftest`, `reward`, or the path `/logs`.
 
@@ -51,13 +59,20 @@ Test rules (`feature_test_code`):
 - Import every NEW symbol added by your edits inside each test function, never at module level,
   so each test fails on its own on the original code.
 - Every test must fail on the original code and pass with your implementation. Assert exact
-  outputs, exception types and messages. Do NOT write "no-feature / backward-compatibility" tests
-  that already pass on unmodified click (existing tests already cover unchanged behaviour).
+  outputs, exception types and messages. Never write a standalone `test_...` function that only
+  tests unchanged/empty/unset behaviour (e.g. `cmd.x = []` or omitting a new setting and invoking
+  `--help`), or only tests pre-existing click validation errors (e.g. invalid integer input). For
+  valid/pass-through tests of a new hook (e.g. `validate()` accepting valid input), record hook
+  calls (e.g. `calls = []; def validate(...): calls.append(value)`) and assert `calls == [...]`
+  so the test FAILS on original click. Verify defaults by asserting the new attribute/parameter
+  directly (e.g. `assert cmd.new_attr == []`) or disabling it after exercising the new feature in
+  the same test.
 - No network, no subprocesses, no `time.sleep`, no randomness, no files outside pytest's
   `tmp_path`, no global state left modified.
 - Never weaken tests during a repair: keep at least as many test functions and assertions. If
   a test asserts behaviour that contradicts the blueprint, correct that assertion instead of
-  deleting it; otherwise fix the implementation.
+  deleting it; otherwise fix the implementation. (If feedback reports tests that PASS on the
+  original code, rewrite or replace those tests 1-for-1 so every test depends on the new API.)
 
 Instruction rules (`instruction_md`):
 - Markdown with exactly these second-level headings, in this order:

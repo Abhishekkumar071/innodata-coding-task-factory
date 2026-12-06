@@ -897,3 +897,89 @@ def test_base_passing_test_can_be_removed_without_weakening_error(
     assert "PASS on the original code" in retry_user and "test_unchanged_compat" in retry_user
     assert "weakened tests" not in retry_user
     assert task.repair_attempts == 1
+
+
+def test_spec_test_accepts_single_and_double_escaped_backslashes_in_instruction():
+    code = '''\
+import pytest
+
+def test_regex_msg():
+    out = "Invalid value: 123-456-789. Expected pattern: \\\\d{3}-\\\\d{2}-\\\\d{4}"
+    assert "Invalid value: 123-456-789. Expected pattern: \\\\d{3}-\\\\d{2}-\\\\d{4}" in out
+'''
+    single = "## Goal\nShows `Invalid value: 123-456-789. Expected pattern: \\d{3}-\\d{2}-\\d{4}`."
+    double = (
+        "## Goal\nShows "
+        "`Invalid value: 123-456-789. Expected pattern: \\\\d{3}-\\\\d{2}-\\\\d{4}`."
+    )
+    assert spec_test_problems(single, code, set()) == []
+    assert spec_test_problems(double, code, set()) == []
+
+
+def test_long_failure_details_promote_error_headline_to_top(tmp_path):
+    long_frames = "\n".join(f"    x = {i}  # padding frame line" for i in range(40))
+    log = (
+        "=================================== FAILURES ===================================\n"
+        "________________________ test_alias_conflict_raises_error ______________________\n\n"
+        "    def test_alias_conflict_raises_error():\n"
+        ">       @cli.command(aliases=['list'])\n"
+        f"{long_frames}\n"
+        "E       TypeError: Command.__init__() got an unexpected keyword argument 'aliases'\n\n"
+        "src/click/decorators.py:248: TypeError\n"
+        "=========================== short test summary info ============================\n"
+    )
+    (tmp_path / "oracle").mkdir()
+    (tmp_path / "oracle" / "pytest.log").write_text(log, encoding="utf-8")
+    failing = f"{TEST_FILE}::test_alias_conflict_raises_error"
+    res = PrecheckResult(
+        task_id="click-02-x",
+        patch_applies=True,
+        fail_to_pass=[failing],
+        base_feature_failed=True,
+        oracle_passed=False,
+        log_dir=str(tmp_path),
+        oracle_summary=_summary(reward=0.0, f2p_passed=0, f2p_not_passed=[failing]),
+        base_summary=_summary(reward=0.0, f2p_passed=0, f2p_not_passed=[failing]),
+    )
+    text = stage1_feedback(res)
+    first_chunk = text.split("--- failure of test_alias_conflict_raises_error ---")[1][:300]
+    assert "TypeError: Command.__init__()" in first_chunk
+
+
+def test_reuses_proven_oracle_edits_if_base_repair_breaks_edits(
+    blueprint, snapshot, baseline, monkeypatch
+):
+    extra_tests = TESTS + "\n\ndef test_unchanged_compat():\n    assert CliRunner() is not None\n"
+    f2p_ids = [
+        f"{TEST_FILE}::test_elapsed_is_float",
+        f"{TEST_FILE}::test_elapsed_is_not_negative",
+        f"{TEST_FILE}::test_default_is_zero",
+        f"{TEST_FILE}::test_negative_value_is_rejected",
+        f"{TEST_FILE}::test_unchanged_compat",
+    ]
+    sandbox = FakeSandbox()
+
+    def base_pass_then_pass(task_id, attempt, candidate, base, *, full_suite):
+        res = sandbox(task_id, attempt, candidate, base, full_suite=full_suite)
+        if attempt == 1:
+            return res.model_copy(update={
+                "fail_to_pass": f2p_ids,
+                "base_feature_failed": False,
+                "oracle_passed": True,
+                "oracle_summary": _summary(reward=1.0, f2p_passed=5, f2p_total=5),
+                "base_summary": _summary(
+                    reward=0.2,
+                    f2p_passed=1,
+                    f2p_total=5,
+                    f2p_not_passed=f2p_ids[:4],
+                ),
+            })
+        return res
+
+    monkeypatch.setattr(synthesizer, "run_stage1", base_pass_then_pass)
+    broken_edit_reply = reply(edits=whole_file(ORIGINAL + "\ndef broken(:\n"), tests=TESTS)
+    task, llm, events = synth(blueprint, snapshot, baseline, reply(tests=extra_tests),
+                              broken_edit_reply)
+    assert "ALREADY PASSED 100%" in calls(llm, "synthesize")[1]["user"]
+    assert any("kept proven Oracle-passing edits" in msg for _, msg in events)
+    assert task.repair_attempts == 1
