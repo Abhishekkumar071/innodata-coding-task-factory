@@ -6,6 +6,7 @@ import harborTrophyImg from '../../assets/3d/harbor-verified-trophy-3d.jpg'
 import dockerCubeImg from '../../assets/3d/docker-sandbox-cube-3d.jpg'
 import teamReviewImg from '../../assets/3d/engineer-team-review-3d.jpg'
 import type {
+  RunSummary,
   TaskInspector as TaskInspectorData,
   TaskSummary,
   ValidationMode,
@@ -48,6 +49,9 @@ import {
 interface TaskInspectorProps {
   task: TaskSummary | null
   tasks: TaskSummary[]
+  runs?: RunSummary[]
+  selectedRunId?: string
+  onRunFilterChange?: (runId: string) => void
   isLoading: boolean
   error: string | null
   onRefresh: () => void
@@ -599,13 +603,21 @@ function TaskInspectorContent({
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => openStageLog(stage1Attempts[stage1Attempts.length - 1]?.attempt ?? 1)}
-                className="shrink-0 rounded-xl bg-error px-4 py-2 text-[13px] font-semibold text-white hover:opacity-90"
-              >
-                Inspect sandbox log
-              </button>
+              {(stage1Attempts.length > 0 || hasPackage) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openStageLog(
+                      stage1Attempts.length > 0
+                        ? stage1Attempts[stage1Attempts.length - 1].attempt
+                        : 1,
+                    )
+                  }
+                  className="shrink-0 rounded-xl bg-error px-4 py-2 text-[13px] font-semibold text-white hover:opacity-90"
+                >
+                  Inspect sandbox log
+                </button>
+              )}
             </div>
           ) : (
             <div className="rounded-2xl border border-running/20 bg-running-soft p-4 text-[14px] text-running">
@@ -1221,6 +1233,9 @@ function TaskInspectorContent({
 export default function TaskInspector({
   task,
   tasks,
+  runs = [],
+  selectedRunId = 'all',
+  onRunFilterChange,
   isLoading,
   error,
   onRefresh,
@@ -1230,15 +1245,20 @@ export default function TaskInspector({
 }: TaskInspectorProps) {
   const [listSearch, setListSearch] = useState('')
 
+  const scopedTasks = useMemo(() => {
+    if (!selectedRunId || selectedRunId === 'all') return tasks
+    return tasks.filter((item) => item.run_id === selectedRunId)
+  }, [selectedRunId, tasks])
+
   const filteredSidebarTasks = useMemo(() => {
     const q = listSearch.trim().toLowerCase()
-    if (!q) return tasks
-    return tasks.filter(
+    if (!q) return scopedTasks
+    return scopedTasks.filter(
       (item) =>
         item.title.toLowerCase().includes(q) ||
         item.task_id.toLowerCase().includes(q),
     )
-  }, [listSearch, tasks])
+  }, [listSearch, scopedTasks])
 
   return (
     <div className="grid min-w-0 gap-5 lg:grid-cols-[300px_minmax(0,1fr)]">
@@ -1249,7 +1269,9 @@ export default function TaskInspector({
             <div>
               <h2 className="text-base font-bold text-text">Tasks</h2>
               <p className="text-[13px] text-text-muted">
-                {tasks.length} generated
+                {selectedRunId !== 'all' && scopedTasks.length !== tasks.length
+                  ? `${scopedTasks.length} in run (${tasks.length} total)`
+                  : `${scopedTasks.length} generated`}
               </p>
             </div>
             <button
@@ -1263,7 +1285,37 @@ export default function TaskInspector({
             </button>
           </div>
 
-          {tasks.length > 0 && (
+          {runs.length > 0 && onRunFilterChange && (
+            <select
+              aria-label="Filter inspector by run"
+              value={selectedRunId}
+              onChange={(e) => {
+                const nextRun = e.target.value
+                onRunFilterChange(nextRun)
+                if (nextRun !== 'all') {
+                  const firstInRun =
+                    tasks.find(
+                      (t) => t.run_id === nextRun && t.status === 'harbor_passed',
+                    ) ?? tasks.find((t) => t.run_id === nextRun)
+                  if (firstInRun) onSelectTask(firstInRun)
+                }
+              }}
+              className="mt-3 w-full rounded-xl border border-border bg-white px-2.5 py-1.5 font-mono text-[12px] text-text outline-none focus:border-brand"
+            >
+              <option value="all">All runs ({tasks.length})</option>
+              {[...runs]
+                .sort((a, b) =>
+                  (b.created_at || b.run_id).localeCompare(a.created_at || a.run_id),
+                )
+                .map((run) => (
+                  <option key={run.run_id} value={run.run_id}>
+                    {run.run_id} ({run.tasks_accepted}/{tasks.filter((t) => t.run_id === run.run_id).length})
+                  </option>
+                ))}
+            </select>
+          )}
+
+          {scopedTasks.length > 0 && (
             <div className="relative mt-3">
               <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-muted" />
               <input

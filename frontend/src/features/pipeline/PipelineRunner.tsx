@@ -91,6 +91,24 @@ function emptyLane(): TaskLaneProgress {
   }
 }
 
+function summarizeLaneError(raw: string): string {
+  const text = raw.trim()
+  if (!text) return ''
+  const errLineMatch = text.match(/^\s*E\s+(.+)$/m)
+  const strippedPrefix = text
+    .replace(
+      /^[a-z0-9-]+:\s*no candidate passed Stage 1 and the package guards after \d+ generation\(s\)\s*-\s*/i,
+      '',
+    )
+    .trim()
+  const withoutTrace = strippedPrefix.split(/\n?---\s*failure of\b/i)[0].trim()
+  const cleanFirst = withoutTrace.replace(/\s+/g, ' ')
+  const summary = errLineMatch
+    ? `${cleanFirst.slice(0, 125)}${cleanFirst.length > 125 ? '...' : ''} (${errLineMatch[1].trim()})`
+    : cleanFirst
+  return summary.length > 195 ? `${summary.slice(0, 192)}...` : summary
+}
+
 interface PipelineRunnerProps {
   health: HealthResponse | null
   onRunComplete?: () => void
@@ -529,20 +547,29 @@ export default function PipelineRunner({
 
         if (event.stage === 'synthesize') {
           if (isTaskError) {
-            if (steps.precheck === 'running') {
+            if (steps.precheck === 'failed') {
+              steps.precheck = 'failed'
+            } else if (steps.precheck === 'done') {
+              steps.synthesize = 'failed'
+            } else if (steps.precheck === 'running') {
               steps.synthesize = 'done'
               steps.precheck = 'failed'
             } else {
               steps.synthesize = 'failed'
             }
+          } else if (
+            msg.includes('revising instruction') ||
+            msg.includes('instruction/package guards')
+          ) {
+            steps.synthesize = 'running'
+            steps.precheck = 'done'
           } else if (dataStatus === 'precheck_passed') {
             steps.synthesize = 'done'
             steps.precheck = 'done'
-          } else if (
-            msg.includes('stage 1') ||
-            msg.includes('docker') ||
-            msg.includes('repair')
-          ) {
+          } else if (msg.includes('repairing')) {
+            steps.synthesize = 'running'
+            steps.precheck = 'running'
+          } else if (msg.includes('stage 1') || msg.includes('docker')) {
             steps.synthesize = 'done'
             steps.precheck = 'running'
           } else {
@@ -1051,7 +1078,11 @@ export default function PipelineRunner({
                   <AlertIcon className="h-4 w-4" />
                 )}
                 {isCompleted
-                  ? 'Pipeline verified'
+                  ? failedLaneCount > 0 && verifiedLaneCount === 0
+                    ? 'Completed with failures'
+                    : failedLaneCount > 0
+                      ? `${verifiedLaneCount} of ${tasks.length} verified`
+                      : 'Pipeline verified'
                   : error && !isRunning
                     ? 'Run stopped with error'
                     : 'Generating & verifying live'}
@@ -1166,6 +1197,12 @@ export default function PipelineRunner({
 
           {/* Centerpiece: 3D 360-degree Circular Pipeline Orbit */}
           <CircularPipelineStage
+            runKey={runId}
+            hubCompletedLabel={
+              tasks.length > 0 && failedLaneCount > 0
+                ? `${verifiedLaneCount}/${tasks.length} Verified`
+                : 'Verified Ready'
+            }
             visibleStages={visibleStages}
             completedStages={completedStages}
             activeStages={activeStages}
@@ -1292,13 +1329,18 @@ export default function PipelineRunner({
 
                       {(lane?.message || lane?.error || task?.reject_reason) && (
                         <p
+                          title={task?.reject_reason || lane?.error || lane?.message}
                           className={`mt-2.5 break-words text-[13px] ${
                             lane?.error || task?.reject_reason
                               ? 'text-error'
                               : 'text-text-muted'
                           }`}
                         >
-                          {task?.reject_reason || lane?.error || lane?.message}
+                          {task?.reject_reason || lane?.error
+                            ? summarizeLaneError(
+                                task?.reject_reason || lane?.error || '',
+                              )
+                            : lane?.message}
                         </p>
                       )}
 
@@ -1400,8 +1442,10 @@ export default function PipelineRunner({
                             {new Date(ev.timestamp).toLocaleTimeString()}
                           </span>
                         </div>
-                        <p className="mt-0.5 break-words text-[13px] text-text-muted">
-                          {ev.message}
+                        <p className="mt-0.5 break-words text-[13px] text-text-muted" title={ev.message}>
+                          {ev.message.length > 240
+                            ? `${ev.message.slice(0, 237)}...`
+                            : ev.message}
                         </p>
                       </div>
                     </div>
@@ -1541,8 +1585,12 @@ export default function PipelineRunner({
                   className="h-2 w-full cursor-pointer accent-brand"
                 />
                 <div className="mt-1.5 flex justify-between text-[13px] text-text-muted">
-                  <span>1 task</span>
-                  <span>Est. ~{count * 2}-{count * 3} min with Harbor</span>
+                  <span>1 task total</span>
+                  <span>
+                    {count < axes.length
+                      ? `Tip: pick ${axes.length}+ to cover all selected areas`
+                      : `Est. ~${count * 2}-${count * 3} min with Harbor`}
+                  </span>
                   <span>15 tasks</span>
                 </div>
               </div>
