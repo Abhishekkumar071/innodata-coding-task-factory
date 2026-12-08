@@ -164,6 +164,24 @@ class NameIndex:
         matches = sorted(q for q in self.qualnames if q.endswith("." + leaf))
         return matches[0] if len(matches) == 1 else None
 
+    def suggest_many(self, symbol: str, files: Sequence[str] = (), limit: int = 3) -> list[str]:
+        """Candidate qualnames matching ``leaf`` (preferring symbols in the proposal's files)."""
+        leaf = symbol.strip().strip("`").removesuffix("()").rsplit(".", 1)[-1]
+        if not leaf or leaf == "__init__":
+            return []
+        prefixes = tuple(
+            "click."
+            + Path(f).with_suffix("").as_posix().removeprefix("src/click/").replace("/", ".")
+            + "."
+            for f in files
+        )
+        matches = sorted(q for q in self.qualnames if q.endswith("." + leaf))
+        if prefixes:
+            scoped = [q for q in matches if q.startswith(prefixes)]
+            if scoped:
+                matches = scoped
+        return matches[:limit]
+
     def collisions(self, names: Iterable[str]) -> list[str]:
         hits = []
         for raw in names:
@@ -250,8 +268,15 @@ def _schema_problem(p: BlueprintProposal, axes: Sequence[str], snapshot: RepoSna
         return "no target_symbols"
     unresolved = [s for s, r in zip(p.target_symbols, resolved, strict=True) if r is None]
     if unresolved:
-        hints = [h for s in unresolved if index and (h := index.suggest(s))]
-        hint_text = f" (did you mean: {', '.join(hints)}?)" if hints else ""
+        hints: list[str] = []
+        if index:
+            for s in unresolved:
+                unique = index.suggest(s)
+                if unique:
+                    hints.append(unique)
+                else:
+                    hints.extend(index.suggest_many(s, p.target_files))
+        hint_text = f" (did you mean: {', '.join(dict.fromkeys(hints))}?)" if hints else ""
         return f"target_symbols not found in the symbol index: {unresolved}{hint_text}"
     if not MIN_CRITERIA <= len(p.acceptance_criteria) <= MAX_CRITERIA:
         return (f"expected {MIN_CRITERIA}-{MAX_CRITERIA} acceptance_criteria, got "

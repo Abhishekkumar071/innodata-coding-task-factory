@@ -645,3 +645,5 @@ def test_schema_guard_suggests_unique_method_when_class_swapped(snapshot):
     idx = NameIndex.build(snapshot)
     # Choice and IntRange both define convert, so no unique guess is suggested.
     assert idx.suggest("click.types.Option.convert") is None
+    many = idx.suggest_many("click.types.Option.convert", ["src/click/types.py"])
+    assert "click.types.Choice.convert" in many and "click.types.IntRange.convert" in many

@@ -74,13 +74,21 @@ function App() {
     [],
   )
 
-  const syncWorkspaceData = useCallback(async () => {
+  const syncWorkspaceData = useCallback(async (focusTaskId?: string) => {
     setTasksLoading(true)
     setTasksError(null)
     try {
       const [taskData, runData] = await Promise.all([getTasks(), getRuns()])
       setTasks(taskData)
       setRuns(runData)
+      if (focusTaskId) {
+        const focused = taskData.find((t) => t.task_id === focusTaskId)
+        if (focused) {
+          if (focused.run_id) setSelectedRunFilter(focused.run_id)
+          setSelectedTask(focused)
+          return
+        }
+      }
       setSelectedTask((current) => {
         if (!current) return pickInitialTask(taskData)
         return (
@@ -157,11 +165,12 @@ function App() {
     (taskId: string) => {
       const found = tasks.find((t) => t.task_id === taskId)
       if (found) {
+        if (found.run_id) setSelectedRunFilter(found.run_id)
         setSelectedTask(found)
         setActivePage('inspector')
         return
       }
-      void syncWorkspaceData().then(() => {
+      void syncWorkspaceData(taskId).then(() => {
         setActivePage('inspector')
       })
     },
@@ -172,6 +181,11 @@ function App() {
     if (runId) setSelectedRunFilter(runId)
     setActivePage('variations')
   }, [])
+
+  const scopedTaskCount =
+    selectedRunFilter === 'all'
+      ? tasks.length
+      : tasks.filter((t) => t.run_id === selectedRunFilter).length
 
   const commitSha = health?.base_commit?.trim() || DEFAULT_BASE_COMMIT
   const releaseTag = health?.release_tag || '8.5.1'
@@ -191,7 +205,7 @@ function App() {
       id: 'variations',
       label: 'Tasks',
       caption: 'Browse & filter dataset',
-      badge: tasks.length,
+      badge: scopedTaskCount,
     },
     {
       id: 'inspector',
@@ -585,6 +599,9 @@ function App() {
               <TaskInspector
                 task={selectedTask}
                 tasks={tasks}
+                runs={runs}
+                selectedRunId={selectedRunFilter}
+                onRunFilterChange={setSelectedRunFilter}
                 isLoading={tasksLoading}
                 error={tasksError}
                 onRefresh={() => void syncWorkspaceData()}

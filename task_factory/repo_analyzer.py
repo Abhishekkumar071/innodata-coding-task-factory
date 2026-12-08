@@ -162,26 +162,36 @@ def extract_symbols(source: str, rel_path: str) -> list[SymbolInfo]:
 
 
 def symbol_spans(source: str, rel_path: str) -> dict[str, tuple[int, int]]:
-    """``qualname -> (first_line, last_line)`` (1-based, inclusive, decorators included).
+    """``qualname -> (first_line, last_line)`` (1-based, inclusive, decorators/overloads included).
 
     Parse-only companion of :func:`extract_symbols` used to send exact excerpts of large files
-    instead of whole files. Same traversal rules (``if``/``try`` blocks, nested classes; first
-    definition of a name wins); unparsable source yields ``{}``.
+    instead of whole files. Same traversal rules (``if``/``try`` blocks, nested classes);
+    ``@overload`` stubs extend the start of the real implementation rather than hiding its body.
     """
     try:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError:
         return {}
     spans: dict[str, tuple[int, int]] = {}
+    overloads: dict[str, tuple[int, int]] = {}
 
     def visit(body: Iterable[ast.stmt], prefix: str) -> None:
         for node in body:
-            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, ast.ClassDef):
                 qual = f"{prefix}.{node.name}"
                 start = min([d.lineno for d in node.decorator_list] + [node.lineno])
                 spans.setdefault(qual, (start, node.end_lineno or node.lineno))
-                if isinstance(node, ast.ClassDef):
-                    visit(node.body, qual)
+                visit(node.body, qual)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}.{node.name}"
+                start = min([d.lineno for d in node.decorator_list] + [node.lineno])
+                end = node.end_lineno or node.lineno
+                if _is_overload(node):
+                    prev_start, _ = overloads.get(qual, (start, end))
+                    overloads[qual] = (min(prev_start, start), end)
+                    continue
+                real_start = min(start, overloads.pop(qual, (start, end))[0])
+                spans.setdefault(qual, (real_start, end))
             elif isinstance(node, ast.If):
                 visit(node.body, prefix)
                 visit(node.orelse, prefix)
@@ -192,6 +202,8 @@ def symbol_spans(source: str, rel_path: str) -> dict[str, tuple[int, int]]:
                     visit(handler.body, prefix)
 
     visit(tree.body, module_qualname(rel_path))
+    for qual, span in overloads.items():
+        spans.setdefault(qual, span)
     return spans
 
 

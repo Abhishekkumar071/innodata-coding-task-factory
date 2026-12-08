@@ -16,7 +16,8 @@ Rules:
   `## Required behaviour`, `## Public API`, `## Errors and messages`, `## Examples`,
   `## Non-goals`, `## Compatibility`.
 - State verbatim every exact string, exception type, `match` message and new public name
-  listed in the issues, in the section where a solver would look for it.
+  listed in the issues, in the section where a solver would look for it (write literal rendered
+  characters cleanly, e.g. `\d{3}` for regex output rather than double-escaped `\\d{3}`).
 - Describe behaviour and public API signatures only. Never include implementation code, test
   code, test file or test function names, pytest node ids, or diff markers (`@@`, `+++`,
   `---`, `diff --git`). Never use the words `fail_to_pass`, `pass_to_pass` or `test_feature`.

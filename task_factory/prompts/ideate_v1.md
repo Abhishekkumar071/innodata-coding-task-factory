@@ -50,6 +50,8 @@ Axis definitions (use the slug verbatim in the `axis` field):
   `ParamType` or a parameter-level rule.
 - `command-routing`: command & group routing (`core.py` Command/Group, `decorators.py`).
   Changes which code runs or in what order: dispatch, resolution, callback lifecycle.
+  If a Group feature relies on `@group.command(...)` accepting a new parameter, include
+  `click.core.Group.command` in `target_symbols` alongside `Group.add_command`.
 - `formatting-termui`: help & terminal formatting (`formatting.py`, `termui.py`, `core.py`
   `Command.format_help` / `Context.make_formatter`). Changes rendered help/usage/terminal
   output, asserted via exact output strings. Avoid modifying `HelpFormatter.write` directly in
@@ -73,9 +75,10 @@ Field requirements for each proposal:
   primary file first.
 - `target_symbols`: fully qualified existing symbols the solution changes, e.g.
   `click.core.Option.__init__` (1-6 entries): the module from the index header followed by
-  the name listed under it. Always verify exact class ownership in `<repository_data>`
-  (`Context.make_formatter` is on `Context`; `Command.make_context` is on `Command`). When two
-  proposals share one axis, pick completely disjoint `target_symbols` (`0` overlap).
+  the name listed under it. Always verify exact class ownership verbatim in `<repository_data>`
+  (`Context.make_formatter` is on `Context`; `Command.make_context` is on `Command`;
+  `format_completion` is on `ShellComplete`, NOT `CompletionItem`). When two proposals share one
+  axis, pick completely disjoint `target_symbols` (`0` overlap).
 - `new_public_names`: every NEW public name the feature introduces (parameter names, flag
   names, attribute names, function or class names). Empty only if the feature changes
   behaviour without adding any name.

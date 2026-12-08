@@ -9,6 +9,8 @@ import {
 } from './orbitStages'
 
 interface CircularPipelineStageProps {
+  runKey?: string
+  hubCompletedLabel?: string
   visibleStages: OrbitStageDefinition[]
   completedStages: OrbitStageSlug[]
   activeStages: OrbitStageSlug[]
@@ -25,6 +27,8 @@ interface CircularPipelineStageProps {
 }
 
 export default function CircularPipelineStage({
+  runKey,
+  hubCompletedLabel,
   visibleStages,
   completedStages,
   activeStages,
@@ -39,8 +43,15 @@ export default function CircularPipelineStage({
   baselinePassToPass,
   runHarbor,
 }: CircularPipelineStageProps) {
-  const [manualInspectedSlug, setManualInspectedSlug] =
-    useState<OrbitStageSlug | null>(null)
+  const selectionScope = `${runKey ?? ''}:${isCompleted ? '1' : '0'}`
+  const [manualSelection, setManualSelection] = useState<{
+    scope: string
+    slug: OrbitStageSlug
+  } | null>(null)
+  const manualInspectedSlug =
+    manualSelection?.scope === selectionScope ? manualSelection.slug : null
+  const setManualInspectedSlug = (slug: OrbitStageSlug | null) =>
+    setManualSelection(slug ? { scope: selectionScope, slug } : null)
 
   const currentLiveSlug =
     activeStages[activeStages.length - 1] ??
@@ -75,7 +86,7 @@ export default function CircularPipelineStage({
     .filter((label): label is string => Boolean(label))
 
   const hubHeadline = isCompleted
-    ? 'Verified Ready'
+    ? hubCompletedLabel || 'Verified Ready'
     : hasError && !isRunning
       ? 'Run Halted'
       : isRunning
